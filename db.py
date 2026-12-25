@@ -1,0 +1,59 @@
+"""قاعدة البيانات (SQLite). المبالغ أعداد صحيحة بالفلس (×100)، والكميات بالآلاف (×1000)."""
+import sqlite3
+from contextlib import contextmanager
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL, salt BLOB NOT NULL, pin_hash BLOB NOT NULL,
+  role TEXT NOT NULL CHECK(role IN ('manager','cashier')), fails INTEGER NOT NULL DEFAULT 0, locked_until REAL NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS sessions(token_hash TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id), expires REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS accounts(code TEXT PRIMARY KEY, name TEXT NOT NULL,
+  kind TEXT NOT NULL CHECK(kind IN ('asset','liability','equity','revenue','expense')));
+CREATE TABLE IF NOT EXISTS parties(id INTEGER PRIMARY KEY, kind TEXT NOT NULL CHECK(kind IN ('customer','supplier')), name TEXT NOT NULL, phone TEXT);
+CREATE TABLE IF NOT EXISTS items(id INTEGER PRIMARY KEY, name TEXT NOT NULL, unit TEXT NOT NULL,
+  kind TEXT NOT NULL CHECK(kind IN ('stock','composite')), price INTEGER NOT NULL,
+  qty INTEGER NOT NULL DEFAULT 0 CHECK(qty >= 0), value INTEGER NOT NULL DEFAULT 0 CHECK(value >= 0),
+  allow_edit INTEGER NOT NULL DEFAULT 0, note TEXT);
+CREATE TABLE IF NOT EXISTS recipe(item_id INTEGER NOT NULL REFERENCES items(id), component_id INTEGER NOT NULL REFERENCES items(id),
+  qty INTEGER NOT NULL CHECK(qty > 0), extra_price INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(item_id, component_id));
+CREATE TABLE IF NOT EXISTS docs(id INTEGER PRIMARY KEY, type TEXT NOT NULL, party_id INTEGER REFERENCES parties(id),
+  total INTEGER NOT NULL, paid INTEGER NOT NULL DEFAULT 0, memo TEXT, user_id INTEGER NOT NULL REFERENCES users(id),
+  client_ref TEXT UNIQUE, created TEXT NOT NULL DEFAULT (datetime('now','+3 hours')));
+CREATE TABLE IF NOT EXISTS lines(id INTEGER PRIMARY KEY, doc_id INTEGER NOT NULL REFERENCES docs(id), item_id INTEGER NOT NULL REFERENCES items(id),
+  qty INTEGER NOT NULL, amount INTEGER NOT NULL, cost INTEGER NOT NULL, ret_qty INTEGER NOT NULL DEFAULT 0,
+  ret_amount INTEGER NOT NULL DEFAULT 0, ret_cost INTEGER NOT NULL DEFAULT 0, details TEXT);
+CREATE TABLE IF NOT EXISTS journal(id INTEGER PRIMARY KEY, doc_id INTEGER NOT NULL REFERENCES docs(id), account TEXT NOT NULL REFERENCES accounts(code),
+  party_id INTEGER REFERENCES parties(id), debit INTEGER NOT NULL DEFAULT 0 CHECK(debit >= 0), credit INTEGER NOT NULL DEFAULT 0 CHECK(credit >= 0));
+"""
+
+ACCOUNTS = [('11', 'الصندوق', 'asset'), ('12', 'العملاء', 'asset'), ('13', 'المخزون', 'asset'),
+            ('21', 'الموردون', 'liability'), ('31', 'رأس المال', 'equity'), ('32', 'مسحوبات المالك', 'equity'),
+            ('41', 'المبيعات', 'revenue'), ('42', 'مرتجع المبيعات', 'revenue'), ('43', 'الخصم المسموح', 'revenue'),
+            ('51', 'تكلفة المبيعات', 'expense'), ('52', 'المصروفات', 'expense'), ('53', 'التالف والعجز', 'expense')]
+
+
+def connect(path):
+    con = sqlite3.connect(path, isolation_level=None, check_same_thread=False, timeout=10)
+    con.row_factory = sqlite3.Row
+    con.execute('PRAGMA foreign_keys=ON')
+    return con
+
+
+def init(path):
+    con = connect(path)
+    con.execute('PRAGMA journal_mode=WAL')
+    con.executescript(SCHEMA)
+    con.executemany('INSERT OR IGNORE INTO accounts VALUES(?,?,?)', ACCOUNTS)
+    con.close()
+
+
+@contextmanager
+def transaction(con):
+    """العملية وقيدها يُحفظان معاً أو لا يُحفظ شيء."""
+    con.execute('BEGIN IMMEDIATE')
+    try:
+        yield con
+    except BaseException:
+        con.execute('ROLLBACK')
+        raise
+    else:
+        con.execute('COMMIT')

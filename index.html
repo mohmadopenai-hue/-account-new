@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>البرنامج المحاسبي</title>
+<style>
+body{margin:0;font-family:Cairo,system-ui,sans-serif;background:#EFF3F3;color:#16211F}
+header{background:#0F5D58;color:#fff;padding:16px;font-size:20px;font-weight:700}
+main{max-width:480px;margin:auto;padding:14px}
+section{background:#fff;border-radius:12px;padding:14px;margin-bottom:12px}
+label{display:block;font-size:13px;margin-bottom:8px}
+input,select,button{font:inherit;width:100%;box-sizing:border-box;min-height:46px;border-radius:10px;border:1px solid #C5CECC;padding:0 10px;background:#fff}
+button{background:#0F5D58;color:#fff;border:0;font-weight:700;margin-top:6px}
+.row{display:flex;justify-content:space-between;padding:4px 0}
+#msg{color:#A03024;min-height:24px}
+[hidden]{display:none}
+</style>
+</head>
+<body>
+<header>البرنامج المحاسبي</header>
+<main>
+<div id="msg" role="status"></div>
+<form id="login">
+<section>
+<label>اسم المستخدم<input id="name" required></label>
+<label>الرمز السري<input id="pin" type="password" required></label>
+<button>دخول</button>
+</section>
+</form>
+<div id="app" hidden>
+<form id="sale">
+<section>
+<label>الصنف<select id="item"></select></label>
+<label>العدد<input id="qty" type="number" min="0.001" step="0.001" value="1"></label>
+<div id="parts"></div>
+<label>العميل<select id="customer"></select></label>
+<label>المدفوع (اتركه فارغاً للدفع الكامل)<input id="paid" type="number" min="0" step="0.01"></label>
+<button>حفظ الفاتورة</button>
+</section>
+</form>
+<section id="result" hidden></section>
+<section id="report" hidden></section>
+</div>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+let token = '', role = '', items = [], ref = crypto.randomUUID ? crypto.randomUUID() : String(Date.now() + Math.random());
+const money = v => (v / 100).toLocaleString('en');
+async function api(path, body) {
+  const res = await fetch('/api/' + path, {method: body ? 'POST' : 'GET',
+    headers: {'Content-Type': 'application/json', Authorization: 'Bearer ' + token},
+    body: body ? JSON.stringify(body) : undefined});
+  const data = await res.json();
+  if (!res.ok) throw new Error(typeof data.detail === 'string' ? data.detail : 'تحقق من المدخلات');
+  return data;
+}
+function line(box, a, b) {
+  const d = document.createElement('div'); d.className = 'row';
+  for (const t of [a, b]) { const s = document.createElement('span'); s.textContent = t; d.append(s); }
+  box.append(d);
+}
+function showParts() {
+  const it = items.find(i => i.id == $('item').value);
+  $('parts').replaceChildren();
+  if (!it || it.kind !== 'composite') return;
+  line($('parts'), 'يمكن تركيب', it.available + ' علبة');
+  for (const c of it.components) {
+    const l = document.createElement('label'), i = document.createElement('input');
+    l.textContent = c.name + ' (' + c.unit + ') للعلبة';
+    Object.assign(i, {type: 'number', min: 0, step: 0.001, value: c.qty / 1000, disabled: !it.allow_edit});
+    i.dataset.id = c.component_id; i.dataset.base = c.qty;
+    l.append(i); $('parts').append(l);
+  }
+}
+async function refresh() {
+  const keep = $('item').value;
+  items = (await api('items')).sort((a, b) => (b.kind === 'composite') - (a.kind === 'composite'));
+  $('item').replaceChildren(...items.map(i => new Option(i.name + ' — ' + money(i.price), i.id)));
+  if (keep) $('item').value = keep;
+  const customers = await api('parties?kind=customer');
+  $('customer').replaceChildren(new Option('زبون نقدي', ''), ...customers.map(c => new Option(c.name, c.id)));
+  showParts();
+  if (role === 'manager') {
+    const s = await api('reports/statements');
+    $('report').hidden = false; $('report').replaceChildren();
+    for (const [k, t] of [['revenue', 'الإيرادات'], ['expenses', 'التكاليف والمصروفات'], ['net_profit', 'صافي الربح'], ['assets', 'الأصول'], ['liabilities', 'الخصوم'], ['equity', 'حقوق الملكية']])
+      line($('report'), t, money(s[k]));
+  }
+}
+const guard = fn => async e => { e.preventDefault(); $('msg').textContent = ''; try { await fn(); } catch (x) { $('msg').textContent = x.message; } };
+$('item').onchange = showParts;
+$('login').onsubmit = guard(async () => {
+  const r = await api('login', {name: $('name').value, pin: $('pin').value});
+  token = r.token; role = r.role; $('login').hidden = true; $('app').hidden = false; await refresh();
+});
+$('sale').onsubmit = guard(async () => {
+  const custom = {};
+  for (const i of $('parts').querySelectorAll('input')) {
+    const v = Math.round(i.value * 1000);
+    if (v !== Number(i.dataset.base)) custom[i.dataset.id] = v;
+  }
+  const r = await api('sales', {client_ref: ref, customer_id: $('customer').value ? Number($('customer').value) : null,
+    paid: $('paid').value === '' ? null : Math.round($('paid').value * 100),
+    rows: [{item_id: Number($('item').value), qty: Math.round($('qty').value * 1000), components: Object.keys(custom).length ? custom : null}]});
+  const d = await api('docs/' + r.id);
+  $('result').hidden = false; $('result').replaceChildren();
+  line($('result'), 'فاتورة رقم', d.id); line($('result'), 'الإجمالي', money(d.total)); line($('result'), 'المدفوع', money(d.paid));
+  ref = crypto.randomUUID ? crypto.randomUUID() : String(Date.now() + Math.random());
+  $('paid').value = ''; await refresh();
+});
+</script>
+</body>
+</html>
