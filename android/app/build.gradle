@@ -1,0 +1,50 @@
+plugins {
+    id 'com.android.application'
+}
+
+def keystore = System.getenv('KEYSTORE_FILE')
+
+android {
+    namespace 'com.shop.accounting'
+    compileSdk 34
+
+    defaultConfig {
+        applicationId 'com.shop.accounting'
+        minSdk 24
+        targetSdk 34
+        versionCode((System.getenv('GITHUB_RUN_NUMBER') ?: '1').toInteger())
+        versionName '0.1.' + (System.getenv('GITHUB_RUN_NUMBER') ?: '1')
+    }
+
+    // الشاشات مصدرها مجلد واحد يستخدمه الويب والتطبيق
+    sourceSets {
+        main {
+            assets.srcDirs = ['../../app/web']
+        }
+    }
+
+    signingConfigs {
+        if (keystore) {
+            release {
+                storeFile file(keystore)
+                storePassword System.getenv('KEYSTORE_PASSWORD')
+                keyAlias System.getenv('KEY_ALIAS')
+                keyPassword System.getenv('KEYSTORE_PASSWORD')
+            }
+        }
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled false
+            if (keystore) {
+                signingConfig signingConfigs.release
+            }
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}

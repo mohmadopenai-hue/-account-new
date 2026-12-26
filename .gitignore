@@ -1,0 +1,17 @@
+# بيانات المحل ومفاتيح التوقيع لا تُرفع أبداً
+*.db
+*.db-wal
+*.db-shm
+*.jks
+*.keystore
+.env
+
+__pycache__/
+.pytest_cache/
+.venv/
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+.idea/
+*.apk

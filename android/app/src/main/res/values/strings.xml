@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">المحاسب</string>
+    <string name="server_title">عنوان خادم المحل</string>
+    <string name="server_hint">http://192.168.1.10:8000</string>
+    <string name="save">حفظ</string>
+    <string name="bad_address">العنوان غير صحيح. مثال: http://192.168.1.10:8000</string>
+    <string name="pending_sales">توجد فواتير لم تُزامن. زامنها قبل تغيير العنوان.</string>
+</resources>

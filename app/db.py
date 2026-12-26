@@ -21,6 +21,13 @@ CREATE TABLE IF NOT EXISTS docs(id INTEGER PRIMARY KEY, type TEXT NOT NULL, part
 CREATE TABLE IF NOT EXISTS lines(id INTEGER PRIMARY KEY, doc_id INTEGER NOT NULL REFERENCES docs(id), item_id INTEGER NOT NULL REFERENCES items(id),
   qty INTEGER NOT NULL, amount INTEGER NOT NULL, cost INTEGER NOT NULL, ret_qty INTEGER NOT NULL DEFAULT 0,
   ret_amount INTEGER NOT NULL DEFAULT 0, ret_cost INTEGER NOT NULL DEFAULT 0, details TEXT);
+CREATE TABLE IF NOT EXISTS moves(line_id INTEGER NOT NULL REFERENCES lines(id), item_id INTEGER NOT NULL REFERENCES items(id),
+  qty INTEGER NOT NULL, cost INTEGER NOT NULL);
+-- rate: قيمة وحدة واحدة من العملة بالعملة الأساسية (×100). صفر = غير مفعلة
+CREATE TABLE IF NOT EXISTS currencies(code TEXT PRIMARY KEY, name TEXT NOT NULL, rate INTEGER NOT NULL DEFAULT 0 CHECK(rate >= 0));
+CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS held(id INTEGER PRIMARY KEY, client_ref TEXT UNIQUE NOT NULL, user_id INTEGER NOT NULL REFERENCES users(id),
+  payload TEXT NOT NULL, reason TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS journal(id INTEGER PRIMARY KEY, doc_id INTEGER NOT NULL REFERENCES docs(id), account TEXT NOT NULL REFERENCES accounts(code),
   party_id INTEGER REFERENCES parties(id), debit INTEGER NOT NULL DEFAULT 0 CHECK(debit >= 0), credit INTEGER NOT NULL DEFAULT 0 CHECK(credit >= 0));
 """
@@ -28,7 +35,18 @@ CREATE TABLE IF NOT EXISTS journal(id INTEGER PRIMARY KEY, doc_id INTEGER NOT NU
 ACCOUNTS = [('11', 'الصندوق', 'asset'), ('12', 'العملاء', 'asset'), ('13', 'المخزون', 'asset'),
             ('21', 'الموردون', 'liability'), ('31', 'رأس المال', 'equity'), ('32', 'مسحوبات المالك', 'equity'),
             ('41', 'المبيعات', 'revenue'), ('42', 'مرتجع المبيعات', 'revenue'), ('43', 'الخصم المسموح', 'revenue'),
-            ('51', 'تكلفة المبيعات', 'expense'), ('52', 'المصروفات', 'expense'), ('53', 'التالف والعجز', 'expense')]
+            ('44', 'إيرادات أخرى', 'revenue'),
+            ('51', 'تكلفة المبيعات', 'expense'), ('52', 'المصروفات', 'expense'), ('53', 'التالف والعجز', 'expense'),
+            ('54', 'فروق الصرف', 'expense')]
+
+
+# أعمدة أضيفت بعد الإصدار الأول؛ تُضاف للقواعد القديمة دون فقد بياناتها
+NEW_COLUMNS = {
+    'items': ['barcode TEXT', 'pack_size INTEGER NOT NULL DEFAULT 0', 'pack_price INTEGER NOT NULL DEFAULT 0',
+              'pack_barcode TEXT', 'min_qty INTEGER NOT NULL DEFAULT 0'],
+    'docs': ['voided_by INTEGER', 'currency TEXT', 'rate INTEGER', 'fx_total INTEGER', 'fx_paid INTEGER'],
+    'journal': ['currency TEXT', 'fx INTEGER NOT NULL DEFAULT 0'],
+}
 
 
 def connect(path):
@@ -42,7 +60,13 @@ def init(path):
     con = connect(path)
     con.execute('PRAGMA journal_mode=WAL')
     con.executescript(SCHEMA)
+    for table, columns in NEW_COLUMNS.items():
+        have = {r['name'] for r in con.execute(f'PRAGMA table_info({table})')}
+        for column in columns:
+            if column.split()[0] not in have:
+                con.execute(f'ALTER TABLE {table} ADD COLUMN {column}')
     con.executemany('INSERT OR IGNORE INTO accounts VALUES(?,?,?)', ACCOUNTS)
+    con.executemany('INSERT OR IGNORE INTO currencies(code,name) VALUES(?,?)', [('SAR', 'ريال سعودي'), ('USD', 'دولار أمريكي')])
     con.close()
 
 
