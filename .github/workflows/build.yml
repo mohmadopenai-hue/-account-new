@@ -63,6 +63,8 @@ jobs:
   phone:
     needs: android
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
@@ -79,3 +81,12 @@ jobs:
           api-level: 30
           arch: x86_64
           script: bash tests/phone_smoke.sh
+      # رابط تنزيل مباشر من صفحة Releases، لا يُنشر إلا بعد نجاح التجربة
+      - name: Publish APK
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp "$(find apk -name '*.apk' | head -1)" accounting.apk
+          gh release create "build-$GITHUB_RUN_NUMBER" accounting.apk --target "$GITHUB_SHA" \
+            --title "المحاسب - نسخة $GITHUB_RUN_NUMBER" --notes "نسخة تجريبية. خذ نسخة احتياطية قبل حذف التطبيق." --latest
