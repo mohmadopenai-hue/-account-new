@@ -1,5 +1,5 @@
 // يحفظ ملفات الواجهة لتفتح دون اتصال. لا يحفظ /api. يعمل على localhost أو HTTPS فقط.
-const CACHE = 'shop-ui-3';
+const CACHE = 'shop-ui-4';
 const FILES = ['/', '/static/app.js', '/static/style.css'];
 self.addEventListener('install', e => e.waitUntil(caches.open(CACHE).then(c => c.addAll(FILES)).then(() => self.skipWaiting())));
 self.addEventListener('activate', e => e.waitUntil(self.clients.claim()));

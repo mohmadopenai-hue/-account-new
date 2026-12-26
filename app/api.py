@@ -50,12 +50,40 @@ class NewParty(BaseModel):
     kind: Literal['customer', 'supplier']
     name: str = Field(min_length=1)
     phone: Optional[str] = None
+    credit_limit: int = Field(0, ge=0, le=MAX)
+
+
+class PartyDetails(BaseModel):
+    name: str = Field(min_length=1)
+    phone: Optional[str] = None
+    credit_limit: int = Field(0, ge=0, le=MAX)
+
+
+class Name(BaseModel):
+    name: str = Field(min_length=1, max_length=60)
+
+
+class Transfer(BaseModel):
+    item_id: int
+    source: int
+    target: int
+    qty: int = Field(gt=0, le=MAX)
 
 
 class NewItem(BaseModel):
     name: str = Field(min_length=1)
     unit: str = Field(min_length=1)
     price: int = Field(ge=0, le=MAX)
+    category: Optional[str] = Field(None, max_length=60)
+    buy_price: int = Field(0, ge=0, le=MAX)
+    barcode: Optional[str] = Field(None, max_length=64)
+    pack_size: int = Field(0, ge=0, le=100_000)
+    pack_price: int = Field(0, ge=0, le=MAX)
+    pack_barcode: Optional[str] = Field(None, max_length=64)
+    min_qty: int = Field(0, ge=0, le=MAX)
+    qty: int = Field(0, ge=0, le=MAX)
+    expiry: Optional[str] = Field(None, max_length=10)
+    warehouse_id: int = 1
 
 
 class ItemDetails(BaseModel):
@@ -65,6 +93,8 @@ class ItemDetails(BaseModel):
     pack_price: int = Field(0, ge=0, le=MAX)
     pack_barcode: Optional[str] = Field(None, max_length=64)
     min_qty: int = Field(0, ge=0, le=MAX)
+    category: Optional[str] = Field(None, max_length=60)
+    buy_price: Optional[int] = Field(None, ge=0, le=MAX)
 
 
 class VoidSale(BaseModel):
@@ -118,8 +148,16 @@ class Exchange(BaseModel):
     source: Optional[str] = None
     amount: int = Field(gt=0, le=MAX)
     target: Optional[str] = None
+    source_wallet: Optional[int] = None
+    target_wallet: Optional[int] = None
     received: int = Field(gt=0, le=MAX)
     memo: Optional[str] = None
+
+
+class WalletMoney(BaseModel):
+    wallet_id: int
+    currency: Optional[str] = None
+    amount: int = Field(gt=0, le=MAX)
 
 
 class Opening(BaseModel):
@@ -128,6 +166,7 @@ class Opening(BaseModel):
     customers: list[PartyAmount] = []
     suppliers: list[PartyAmount] = []
     foreign_cash: list[Money] = []
+    wallet_cash: list[WalletMoney] = []
 
 
 class Purchase(BaseModel):
@@ -136,6 +175,9 @@ class Purchase(BaseModel):
     paid: int = Field(ge=0, le=MAX)
     freight: int = Field(0, ge=0, le=MAX)
     currency: Optional[str] = None
+    wallet_id: Optional[int] = None
+    warehouse_id: int = 1
+    expiry: list[Optional[str]] = []
 
 
 class SaleRow(BaseModel):
@@ -152,6 +194,8 @@ class Sale(BaseModel):
     discount: int = Field(0, ge=0, le=MAX)
     client_ref: Optional[str] = Field(None, max_length=64)
     currency: Optional[str] = None
+    wallet_id: Optional[int] = None
+    warehouse_id: int = 1
 
 
 class OfflineRow(SaleRow):
@@ -186,11 +230,13 @@ class Count(BaseModel):
 
 class Stocktake(BaseModel):
     counts: list[Count]
+    warehouse_id: int = 1
 
 
 class CashCount(BaseModel):
     counted: int = Field(ge=0, le=MAX)
     currency: Optional[str] = None
+    wallet_id: Optional[int] = None
 
 
 class EntryRow(BaseModel):
@@ -210,6 +256,7 @@ class Voucher(BaseModel):
     party_id: Optional[int] = None
     memo: Optional[str] = None
     currency: Optional[str] = None
+    wallet_id: Optional[int] = None
 
 
 def create_app(path=None):
@@ -275,8 +322,42 @@ def create_app(path=None):
 
     @app.post('/api/parties')
     def add_party(body: NewParty, con=Depends(get_db), user=Depends(current)):
-        return {'id': con.execute('INSERT INTO parties(kind,name,phone) VALUES(?,?,?)',
-                                  (body.kind, body.name, body.phone)).lastrowid}
+        return {'id': con.execute('INSERT INTO parties(kind,name,phone,credit_limit) VALUES(?,?,?,?)',
+                                  (body.kind, body.name, body.phone, body.credit_limit)).lastrowid}
+
+    @app.post('/api/parties/{party_id}')
+    def set_party(party_id: int, body: PartyDetails, con=Depends(get_db), user=Depends(manager)):
+        core.need(con.execute('UPDATE parties SET name=?, phone=?, credit_limit=? WHERE id=?',
+                              (body.name, body.phone, body.credit_limit, party_id)).rowcount, 'غير موجود')
+        return {'id': party_id}
+
+    def add_name(con, table, name):
+        core.need(name.strip() and not con.execute(f'SELECT 1 FROM {table} WHERE name=?', (name.strip(),)).fetchone(), 'الاسم مستخدم')
+        return {'id': con.execute(f'INSERT INTO {table}(name) VALUES(?)', (name.strip(),)).lastrowid}
+
+    @app.get('/api/warehouses')
+    def warehouses(con=Depends(get_db), user=Depends(current)):
+        return [dict(r) for r in con.execute('SELECT id,name FROM warehouses ORDER BY id')]
+
+    @app.post('/api/warehouses')
+    def add_warehouse(body: Name, con=Depends(get_db), user=Depends(manager)):
+        return add_name(con, 'warehouses', body.name)
+
+    @app.get('/api/wallets')
+    def wallets(con=Depends(get_db), user=Depends(current)):
+        return [dict(r) for r in con.execute('SELECT id,name FROM wallets ORDER BY id')]
+
+    @app.post('/api/wallets')
+    def add_wallet(body: Name, con=Depends(get_db), user=Depends(manager)):
+        return add_name(con, 'wallets', body.name)
+
+    @app.post('/api/transfer')
+    def transfer(body: Transfer, con=Depends(get_db), user=Depends(manager)):
+        return write(con, core.transfer, user['id'], body.item_id, body.source, body.target, body.qty)
+
+    @app.get('/api/expiring')
+    def expiring(days: int = 30, con=Depends(get_db), user=Depends(current)):
+        return core.expiring(con, max(0, min(days, 3650)))
 
     @app.get('/api/parties')
     def parties(kind: Literal['customer', 'supplier'], con=Depends(get_db), user=Depends(current)):
@@ -310,20 +391,25 @@ def create_app(path=None):
         out = []
         for i in con.execute('SELECT * FROM items ORDER BY id').fetchall():
             row = {k: i[k] for k in ('id', 'name', 'unit', 'kind', 'price', 'qty', 'allow_edit', 'note',
-                                     'barcode', 'pack_size', 'pack_price', 'pack_barcode', 'min_qty')}
+                                     'barcode', 'pack_size', 'pack_price', 'pack_barcode', 'min_qty', 'category')}
+            places = [w[0] for w in con.execute('SELECT id FROM warehouses')]
+            if i['kind'] == 'stock':
+                row['stocks'] = {w: core.stock_at(con, i['id'], w) for w in places}
             if i['kind'] == 'composite':
                 row['available'] = core.available(con, i['id'])
+                row['available_in'] = {w: core.available(con, i['id'], w) for w in places}
                 row['components'] = [dict(c) for c in con.execute(
                     'SELECT r.component_id, x.name, x.unit, r.qty, r.extra_price FROM recipe r '
                     'JOIN items x ON x.id=r.component_id WHERE r.item_id=?', (i['id'],))]
             if user['role'] == 'manager':
                 row['stock_value'] = i['value']
+                row['buy_price'] = i['buy_price']
             out.append(row)
         return out
 
     @app.post('/api/items')
     def add_item(body: NewItem, con=Depends(get_db), user=Depends(manager)):
-        return write(con, core.add_item, body.name, body.unit, body.price)
+        return write(con, core.add_item, **dump(body), user=user['id'])
 
     @app.post('/api/items/{item_id}')
     def set_item(item_id: int, body: ItemDetails, con=Depends(get_db), user=Depends(manager)):
@@ -354,12 +440,14 @@ def create_app(path=None):
                      [(r.item_id, r.qty, r.value) for r in body.items],
                      [(p.party_id, p.amount, p.currency) for p in body.customers],
                      [(p.party_id, p.amount, p.currency) for p in body.suppliers],
-                     [(m.currency, m.amount) for m in body.foreign_cash])
+                     [(m.currency, m.amount) for m in body.foreign_cash],
+                     [(m.wallet_id, m.currency, m.amount) for m in body.wallet_cash])
 
     @app.post('/api/purchases')
     def purchase(body: Purchase, con=Depends(get_db), user=Depends(manager)):
         return write(con, core.purchase, user['id'], body.supplier_id,
-                     [(r.item_id, r.qty, r.value) for r in body.rows], body.paid, body.freight, body.currency)
+                     [(r.item_id, r.qty, r.value) for r in body.rows], body.paid, body.freight, body.currency,
+                     body.wallet_id, body.warehouse_id, dict(enumerate(body.expiry)))
 
     @app.post('/api/sales')
     def sale(body: Sale, con=Depends(get_db), user=Depends(current)):
@@ -367,13 +455,15 @@ def create_app(path=None):
             raise HTTPException(403, 'الخصم يحتاج صلاحية المدير')
         return write(con, core.sale, user['id'], [dump(r) for r in body.rows],
                      body.paid, body.customer_id, body.discount, body.client_ref,
-                     currency=body.currency)
+                     currency=body.currency, wallet=body.wallet_id, warehouse_id=body.warehouse_id)
 
     @app.post('/api/sync')
     def sync(body: OfflineSale, con=Depends(get_db), user=Depends(current)):
         if body.discount and user['role'] != 'manager':
             raise HTTPException(403, 'الخصم يحتاج صلاحية المدير')
-        return core.sync_sale(con, user['id'], dump(body))
+        data = dump(body)
+        data['wallet'] = data.pop('wallet_id')
+        return core.sync_sale(con, user['id'], data)
 
     @app.get('/api/held')
     def held(con=Depends(get_db), user=Depends(manager)):
@@ -407,8 +497,9 @@ def create_app(path=None):
 
     @app.get('/api/docs/{doc_id}')
     def get_doc(doc_id: int, con=Depends(get_db), user=Depends(current)):
-        doc = con.execute('SELECT d.id,d.type,d.party_id,p.name AS party,d.total,d.paid,d.currency,d.fx_total,d.fx_paid,d.created,d.memo,d.voided_by FROM docs d '
-                          'LEFT JOIN parties p ON p.id=d.party_id WHERE d.id=?', (doc_id,)).fetchone()
+        doc = con.execute('SELECT d.id,d.type,d.party_id,p.name AS party,p.phone,d.wallet_id,w.name AS wallet,h.name AS warehouse,d.total,d.paid,d.currency,d.fx_total,d.fx_paid,d.created,d.memo,d.voided_by FROM docs d '
+                          'LEFT JOIN parties p ON p.id=d.party_id LEFT JOIN wallets w ON w.id=d.wallet_id '
+                          'LEFT JOIN warehouses h ON h.id=d.warehouse_id WHERE d.id=?', (doc_id,)).fetchone()
         allowed = ('sale', 'sale_return', 'purchase', 'purchase_return') if user['role'] == 'manager' else ('sale',)
         if not doc or doc['type'] not in allowed:
             raise HTTPException(404, 'الفاتورة غير موجودة')
@@ -422,11 +513,11 @@ def create_app(path=None):
 
     @app.post('/api/stocktake')
     def stocktake(body: Stocktake, con=Depends(get_db), user=Depends(manager)):
-        return write(con, core.stocktake, user['id'], [(c.item_id, c.qty) for c in body.counts])
+        return write(con, core.stocktake, user['id'], [(c.item_id, c.qty) for c in body.counts], body.warehouse_id)
 
     @app.post('/api/cash-count')
     def cash_count(body: CashCount, con=Depends(get_db), user=Depends(manager)):
-        return write(con, core.cash_count, user['id'], body.counted, body.currency)
+        return write(con, core.cash_count, user['id'], body.counted, body.currency, body.wallet_id)
 
     @app.post('/api/journal')
     def journal(body: Entry, con=Depends(get_db), user=Depends(manager)):
@@ -448,8 +539,11 @@ def create_app(path=None):
         out = {'today': today, 'sales': sales}
         if user['role'] == 'manager':
             foreign = {r['currency']: r['amount'] for r in con.execute(
-                'SELECT currency, SUM(fx) AS amount FROM journal WHERE account=? AND currency IS NOT NULL '
+                'SELECT currency, SUM(fx) AS amount FROM journal WHERE account=? AND currency IS NOT NULL AND wallet IS NULL '
                 'GROUP BY currency HAVING SUM(fx)<>0', (core.CASH,))}
+            out['wallets'] = [dict(r) for r in con.execute(
+                'SELECT w.id, w.name, j.currency, CASE WHEN j.currency IS NULL THEN SUM(j.debit-j.credit) ELSE SUM(j.fx) END AS amount '
+                'FROM journal j JOIN wallets w ON w.id=j.wallet WHERE j.account=? GROUP BY w.id, j.currency HAVING amount<>0', (core.CASH,))]
             out.update(cash=core.on_hand(con), foreign_cash=foreign, profit=core.statements(con, today, today)['net_profit'])
         return out
 
@@ -472,7 +566,7 @@ def create_app(path=None):
     def voucher(body: Voucher, con=Depends(get_db), user=Depends(current)):
         if body.type != 'receipt' and user['role'] != 'manager':
             raise HTTPException(403, 'تحتاج صلاحية المدير')
-        return write(con, core.voucher, user['id'], body.type, body.amount, body.party_id, body.memo, body.currency)
+        return write(con, core.voucher, user['id'], body.type, body.amount, body.party_id, body.memo, body.currency, body.wallet_id)
 
     @app.get('/api/reports/trial-balance')
     def trial(start: Optional[str] = None, end: Optional[str] = None, con=Depends(get_db), user=Depends(manager)):

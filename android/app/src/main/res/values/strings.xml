@@ -13,4 +13,6 @@
     <string name="backup_saved">تم حفظ النسخة الاحتياطية</string>
     <string name="restored">تم استرجاع النسخة. ادخل من جديد.</string>
     <string name="file_failed">تعذر التعامل مع الملف</string>
+    <string name="scan_prompt">وجّه الكاميرا إلى الباركود</string>
+    <string name="no_app">لا يوجد تطبيق مناسب للإرسال</string>
 </resources>

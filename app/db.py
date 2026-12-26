@@ -23,6 +23,12 @@ CREATE TABLE IF NOT EXISTS lines(id INTEGER PRIMARY KEY, doc_id INTEGER NOT NULL
   ret_amount INTEGER NOT NULL DEFAULT 0, ret_cost INTEGER NOT NULL DEFAULT 0, details TEXT);
 CREATE TABLE IF NOT EXISTS moves(line_id INTEGER NOT NULL REFERENCES lines(id), item_id INTEGER NOT NULL REFERENCES items(id),
   qty INTEGER NOT NULL, cost INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS warehouses(id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL);
+-- كميات المخازن الفرعية فقط؛ المخزن الرئيسي (1) = رصيد الصنف ناقص مجموعها
+CREATE TABLE IF NOT EXISTS stock(item_id INTEGER NOT NULL REFERENCES items(id), warehouse_id INTEGER NOT NULL REFERENCES warehouses(id),
+  qty INTEGER NOT NULL CHECK(qty >= 0), PRIMARY KEY(item_id, warehouse_id));
+CREATE TABLE IF NOT EXISTS batches(id INTEGER PRIMARY KEY, item_id INTEGER NOT NULL REFERENCES items(id), expiry TEXT NOT NULL, qty INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS wallets(id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL);
 -- rate: قيمة وحدة واحدة من العملة بالعملة الأساسية (×100). صفر = غير مفعلة
 CREATE TABLE IF NOT EXISTS currencies(code TEXT PRIMARY KEY, name TEXT NOT NULL, rate INTEGER NOT NULL DEFAULT 0 CHECK(rate >= 0));
 CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -43,9 +49,11 @@ ACCOUNTS = [('11', 'الصندوق', 'asset'), ('12', 'العملاء', 'asset')
 # أعمدة أضيفت بعد الإصدار الأول؛ تُضاف للقواعد القديمة دون فقد بياناتها
 NEW_COLUMNS = {
     'items': ['barcode TEXT', 'pack_size INTEGER NOT NULL DEFAULT 0', 'pack_price INTEGER NOT NULL DEFAULT 0',
-              'pack_barcode TEXT', 'min_qty INTEGER NOT NULL DEFAULT 0'],
-    'docs': ['voided_by INTEGER', 'currency TEXT', 'rate INTEGER', 'fx_total INTEGER', 'fx_paid INTEGER'],
-    'journal': ['currency TEXT', 'fx INTEGER NOT NULL DEFAULT 0'],
+              'pack_barcode TEXT', 'min_qty INTEGER NOT NULL DEFAULT 0',
+              'category TEXT', 'buy_price INTEGER NOT NULL DEFAULT 0'],
+    'parties': ['credit_limit INTEGER NOT NULL DEFAULT 0'],
+    'docs': ['voided_by INTEGER', 'currency TEXT', 'rate INTEGER', 'fx_total INTEGER', 'fx_paid INTEGER', 'warehouse_id INTEGER', 'wallet_id INTEGER'],
+    'journal': ['currency TEXT', 'fx INTEGER NOT NULL DEFAULT 0', 'wallet INTEGER'],
 }
 
 
@@ -67,6 +75,9 @@ def init(path):
                 con.execute(f'ALTER TABLE {table} ADD COLUMN {column}')
     con.executemany('INSERT OR IGNORE INTO accounts VALUES(?,?,?)', ACCOUNTS)
     con.executemany('INSERT OR IGNORE INTO currencies(code,name) VALUES(?,?)', [('SAR', 'ريال سعودي'), ('USD', 'دولار أمريكي')])
+    con.execute("INSERT OR IGNORE INTO warehouses VALUES(1,'المخزن الرئيسي')")
+    if not con.execute('SELECT 1 FROM wallets').fetchone():
+        con.executemany('INSERT INTO wallets(name) VALUES(?)', [('جوالي',), ('جيب',), ('ون كاش',), ('فلوسك',), ('الكريمي',)])
     con.close()
 
 

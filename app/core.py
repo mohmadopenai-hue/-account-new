@@ -1,5 +1,6 @@
 """منطق العمل: المخزون، الصنف المركّب، القيود، التقارير. كل دالة كتابة تُستدعى داخل transaction()."""
 import json
+from datetime import date
 
 from . import db
 
@@ -47,12 +48,13 @@ def post(con, doc, entries):
     rows = []
     for e in entries:
         account, debit, credit, party_id = e[:4]
-        currency, fx = e[4:] if len(e) > 4 else (None, 0)
+        currency, fx = e[4:6] if len(e) > 4 else (None, 0)
+        wallet = e[6] if len(e) > 6 else None  # None = الصندوق النقدي
         if debit or credit:
-            rows.append((doc, account, debit, credit, party_id, currency, fx if currency else 0))
+            rows.append((doc, account, debit, credit, party_id, currency, fx if currency else 0, wallet))
     if sum(r[2] for r in rows) != sum(r[3] for r in rows):
         raise AssertionError('قيد غير متوازن')
-    con.executemany('INSERT INTO journal(doc_id,account,debit,credit,party_id,currency,fx) VALUES(?,?,?,?,?,?,?)', rows)
+    con.executemany('INSERT INTO journal(doc_id,account,debit,credit,party_id,currency,fx,wallet) VALUES(?,?,?,?,?,?,?,?)', rows)
 
 
 def fx_line(gain):
@@ -74,37 +76,45 @@ def to_fx(amount, rate):
     return share(amount, 100, rate)
 
 
-def holding(con, account, currency, party_id=None):
+def holding(con, account, currency, party_id=None, wallet=None):
     """(القيمة بالأساسية، المبلغ بالعملة) لحساب في عملة معينة. currency=None للعملة الأساسية."""
     sql = 'SELECT COALESCE(SUM(debit-credit),0), COALESCE(SUM(fx),0) FROM journal WHERE account=? AND currency IS ?'
     args = [account, currency]
     if party_id is not None:
         sql, args = sql + ' AND party_id=?', args + [party_id]
+    if account == CASH:
+        sql, args = sql + ' AND wallet IS ?', args + [wallet]
     return tuple(con.execute(sql, args).fetchone())
 
 
-def on_hand(con, currency=None):
-    base, fx = holding(con, CASH, currency)
+def check_wallet(con, wallet):
+    if wallet is not None:
+        need(con.execute('SELECT 1 FROM wallets WHERE id=?', (wallet,)).fetchone(), 'المحفظة غير موجودة')
+
+
+def on_hand(con, currency=None, wallet=None):
+    base, fx = holding(con, CASH, currency, wallet=wallet)
     return fx if currency else base
 
 
-def cash_out_value(con, currency, amount):
+def cash_out_value(con, currency, amount, wallet=None):
     """قيمة النقد الخارج من الصندوق بمتوسط تكلفة العملة فيه."""
-    need(amount <= on_hand(con, currency), 'رصيد الصندوق بهذه العملة لا يكفي')
+    check_wallet(con, wallet)
+    need(amount <= on_hand(con, currency, wallet), 'رصيد الصندوق أو المحفظة بهذه العملة لا يكفي')
     if not currency:
         return amount
-    base, fx = holding(con, CASH, currency)
+    base, fx = holding(con, CASH, currency, wallet=wallet)
     return share(base, amount, fx) if amount else 0
 
 
 def settle(con, doc):
     """إذا صار رصيد صندوق أو طرف بعملة أجنبية صفراً، تُقفل قيمته المتبقية على فروق الصرف."""
-    touched = con.execute('SELECT DISTINCT account,currency,party_id FROM journal WHERE doc_id=? AND currency IS NOT NULL '
+    touched = con.execute('SELECT DISTINCT account,currency,party_id,wallet FROM journal WHERE doc_id=? AND currency IS NOT NULL '
                           'AND account IN (?,?,?)', (doc, CASH, CUSTOMERS, SUPPLIERS)).fetchall()
     for t in touched:
-        base, fx = holding(con, t['account'], t['currency'], t['party_id'])
+        base, fx = holding(con, t['account'], t['currency'], t['party_id'], t['wallet'])
         if fx == 0 and base:
-            post(con, doc, [(t['account'], max(-base, 0), max(base, 0), t['party_id'], t['currency'], 0), fx_line(-base)])
+            post(con, doc, [(t['account'], max(-base, 0), max(base, 0), t['party_id'], t['currency'], 0, t['wallet']), fx_line(-base)])
 
 
 def set_currency(con, doc, currency, rate, total, paid):
@@ -112,16 +122,42 @@ def set_currency(con, doc, currency, rate, total, paid):
         con.execute('UPDATE docs SET currency=?, rate=?, fx_total=?, fx_paid=? WHERE id=?', (currency, rate, total, paid, doc))
 
 
-def stock_in(con, item_id, qty, value):
+MAIN = 1  # المخزن الرئيسي
+
+
+def warehouse(con, warehouse_id):
+    need(con.execute('SELECT 1 FROM warehouses WHERE id=?', (warehouse_id,)).fetchone(), 'المخزن غير موجود')
+    return warehouse_id
+
+
+def stock_at(con, item_id, warehouse_id):
+    if warehouse_id != MAIN:
+        row = con.execute('SELECT qty FROM stock WHERE item_id=? AND warehouse_id=?', (item_id, warehouse_id)).fetchone()
+        return row[0] if row else 0
+    others = con.execute('SELECT COALESCE(SUM(qty),0) FROM stock WHERE item_id=?', (item_id,)).fetchone()[0]
+    return item(con, item_id)['qty'] - others
+
+
+def place(con, item_id, warehouse_id, qty):
+    """يعدّل كمية المخزن الفرعي (الرئيسي يُحسب من رصيد الصنف)."""
+    if warehouse_id != MAIN:
+        new = stock_at(con, item_id, warehouse_id) + qty
+        con.execute('INSERT INTO stock VALUES(?,?,?) ON CONFLICT(item_id,warehouse_id) DO UPDATE SET qty=excluded.qty',
+                    (item_id, warehouse_id, new))
+
+
+def stock_in(con, item_id, qty, value, warehouse_id=MAIN):
     con.execute('UPDATE items SET qty=qty+?, value=value+? WHERE id=?', (qty, value, item_id))
+    place(con, item_id, warehouse_id, qty)
 
 
-def stock_out(con, item_id, qty):
+def stock_out(con, item_id, qty, warehouse_id=MAIN):
     """يخصم بالمتوسط المرجح ويعيد التكلفة."""
     it = item(con, item_id)
-    need(qty <= it['qty'], f"الكمية غير كافية من «{it['name']}»: المتوفر {it['qty'] / 1000:g} {it['unit']}")
+    have = stock_at(con, item_id, warehouse_id)
+    need(qty <= have, f"الكمية غير كافية من «{it['name']}»: المتوفر {have / 1000:g} {it['unit']}")
     cost = share(it['value'], qty, it['qty'])
-    stock_in(con, item_id, -qty, -cost)
+    stock_in(con, item_id, -qty, -cost, warehouse_id)
     return cost
 
 
@@ -133,8 +169,53 @@ def balance(con, account, party_id=None):
 
 
 # ---------- الأصناف ----------
-def add_item(con, name, unit, price):
-    return con.execute("INSERT INTO items(name,unit,kind,price) VALUES(?,?,'stock',?)", (name, unit, price)).lastrowid
+def add_item(con, name, unit, price, category=None, buy_price=0, barcode=None, pack_size=0, pack_price=0,
+             pack_barcode=None, min_qty=0, qty=0, expiry=None, warehouse_id=MAIN, user=None):
+    """qty: كمية موجودة عند إضافة الصنف، تُسجَّل بسعر الشراء مقابل رأس المال."""
+    new = con.execute("INSERT INTO items(name,unit,kind,price) VALUES(?,?,'stock',?)", (name, unit, price)).lastrowid
+    set_item(con, new, price, barcode, pack_size, pack_price, pack_barcode, min_qty, category, buy_price)
+    if qty:
+        need(buy_price > 0, 'أدخل سعر الشراء حتى تُحسب قيمة الكمية')
+        warehouse(con, warehouse_id)
+        value = share(buy_price, qty, 1000)
+        stock_in(con, new, qty, value, warehouse_id)
+        doc = new_doc(con, 'stock_add', user, value, memo=name)
+        post(con, doc, [(STOCK, value, 0, None), (CAPITAL, 0, value, None)])
+        add_batch(con, new, expiry, qty)
+    return new
+
+
+def add_batch(con, item_id, expiry, qty):
+    if expiry:
+        try:
+            date.fromisoformat(expiry)
+        except ValueError:
+            raise Rejected('تاريخ الانتهاء غير صحيح')
+        con.execute('INSERT INTO batches(item_id,expiry,qty) VALUES(?,?,?)', (item_id, expiry, qty))
+
+
+def expiring(con, days=30):
+    """يفترض أن الأقدم انتهاءً يُباع أولاً، فالباقي من الدفعات الأحدث تاريخاً."""
+    limit = con.execute("SELECT date('now','+3 hours',?)", (f'+{days} days',)).fetchone()[0]
+    out, left = [], {}
+    for b in con.execute('SELECT b.*, i.name, i.unit, i.qty AS have FROM batches b JOIN items i ON i.id=b.item_id '
+                         'ORDER BY b.expiry DESC, b.id DESC').fetchall():
+        remaining = left.setdefault(b['item_id'], b['have'])
+        part = min(remaining, b['qty'])
+        left[b['item_id']] = remaining - part
+        if part > 0 and b['expiry'] <= limit:
+            out.append({'item_id': b['item_id'], 'name': b['name'], 'unit': b['unit'], 'expiry': b['expiry'], 'qty': part})
+    return out[::-1]
+
+
+def transfer(con, user, item_id, source, target, qty):
+    it = item(con, item_id)
+    need(it['kind'] == 'stock' and qty > 0, 'كمية غير صحيحة')
+    need(warehouse(con, source) != warehouse(con, target), 'اختر مخزنين مختلفين')
+    need(qty <= stock_at(con, item_id, source), 'الكمية غير متوفرة في المخزن المحوَّل منه')
+    place(con, item_id, source, -qty)
+    place(con, item_id, target, qty)
+    return new_doc(con, 'transfer', user, 0, memo=f"{it['name']} × {qty / 1000:g}")
 
 
 def add_composite(con, name, price, components, allow_edit=True):
@@ -149,13 +230,14 @@ def add_composite(con, name, price, components, allow_edit=True):
     return new
 
 
-def available(con, item_id):
+def available(con, item_id, warehouse_id=MAIN):
     """عدد العلب الممكن تركيبها من المكوّنات الحالية."""
-    return min(r[0] for r in con.execute(
-        'SELECT i.qty / r.qty FROM recipe r JOIN items i ON i.id=r.component_id WHERE r.item_id=?', (item_id,)))
+    return min(stock_at(con, r['component_id'], warehouse_id) // r['qty'] for r in con.execute(
+        'SELECT component_id, qty FROM recipe WHERE item_id=?', (item_id,)).fetchall())
 
 
-def set_item(con, item_id, price, barcode=None, pack_size=0, pack_price=0, pack_barcode=None, min_qty=0):
+def set_item(con, item_id, price, barcode=None, pack_size=0, pack_price=0, pack_barcode=None, min_qty=0,
+             category=None, buy_price=None):
     """سعر الصنف وباركوده وكرتونه وحد التنبيه. المخزون يبقى دائماً بالوحدة الصغرى."""
     it = item(con, item_id)
     barcode, pack_barcode = (barcode or '').strip() or None, (pack_barcode or '').strip() or None
@@ -170,6 +252,8 @@ def set_item(con, item_id, price, barcode=None, pack_size=0, pack_price=0, pack_
                              (item_id, code, code)).fetchone(), f'الباركود {code} مستخدم لصنف آخر')
     con.execute('UPDATE items SET price=?, barcode=?, pack_size=?, pack_price=?, pack_barcode=?, min_qty=? WHERE id=?',
                 (price, barcode, pack_size, pack_price, pack_barcode, min_qty, item_id))
+    con.execute('UPDATE items SET category=COALESCE(?,category), buy_price=COALESCE(?,buy_price) WHERE id=?',
+                (None if category is None else category.strip(), buy_price, item_id))
     return item_id
 
 
@@ -181,14 +265,14 @@ def void_sale(con, user, doc_id, reason):
     lines = con.execute('SELECT * FROM lines WHERE doc_id=?', (doc_id,)).fetchall()
     need(not any(x['ret_qty'] for x in lines), 'الفاتورة عليها مرتجع؛ أكمل إرجاع الباقي بدل الإلغاء')
     paid = doc['fx_paid'] if doc['currency'] else doc['paid']
-    need(paid <= on_hand(con, doc['currency']), 'رصيد الصندوق لا يكفي')
+    need(paid <= on_hand(con, doc['currency'], doc['wallet_id']), 'رصيد الصندوق لا يكفي')
     for x in lines:
         moves = con.execute('SELECT * FROM moves WHERE line_id=?', (x['id'],)).fetchall()
         need(moves, 'فاتورة من إصدار سابق لا يمكن إلغاؤها؛ استخدم المرتجع')
         for m in moves:
-            stock_in(con, m['item_id'], m['qty'], m['cost'])
+            stock_in(con, m['item_id'], m['qty'], m['cost'], doc['warehouse_id'] or MAIN)
     void = new_doc(con, 'void', user, doc['total'], doc['party_id'], doc['paid'], reason)
-    post(con, void, [(j['account'], j['credit'], j['debit'], j['party_id'], j['currency'], -j['fx'])
+    post(con, void, [(j['account'], j['credit'], j['debit'], j['party_id'], j['currency'], -j['fx'], j['wallet'])
                      for j in con.execute('SELECT * FROM journal WHERE doc_id=?', (doc_id,)).fetchall()])
     set_currency(con, void, doc['currency'], doc['rate'], doc['fx_total'], doc['fx_paid'])
     settle(con, void)
@@ -197,12 +281,16 @@ def void_sale(con, user, doc_id, reason):
 
 
 # ---------- العمليات ----------
-def opening(con, user, cash=0, items=(), customers=(), suppliers=(), foreign_cash=()):
+def opening(con, user, cash=0, items=(), customers=(), suppliers=(), foreign_cash=(), wallet_cash=()):
     """items: (item_id, qty, value). customers/suppliers: (party_id, amount[, currency]). foreign_cash: (currency, amount)."""
     need(not con.execute("SELECT 1 FROM docs WHERE type='opening'").fetchone(), 'اعتُمدت الأرصدة الافتتاحية سابقاً')
     entries = [(CASH, cash, 0, None)]
     for currency, amount in foreign_cash:
         entries.append((CASH, to_base(amount, rate_of(con, currency)), 0, None, currency, amount))
+    for wallet, currency, amount in wallet_cash:
+        check_wallet(con, wallet)
+        base = to_base(amount, rate_of(con, currency)) if currency else amount
+        entries.append((CASH, base, 0, None, currency, amount, wallet))
     for item_id, qty, value in items:
         need(item(con, item_id)['kind'] == 'stock', 'لا رصيد افتتاحي للصنف المركّب')
         stock_in(con, item_id, qty, value)
@@ -220,9 +308,10 @@ def opening(con, user, cash=0, items=(), customers=(), suppliers=(), foreign_cas
     return doc
 
 
-def purchase(con, user, supplier_id, rows, paid, freight=0, currency=None):
-    """rows: (item_id, qty, value). المبالغ بعملة الفاتورة. النقل يُوزَّع على الأصناف بحسب القيمة."""
+def purchase(con, user, supplier_id, rows, paid, freight=0, currency=None, wallet=None, warehouse_id=MAIN, expiry=None):
+    """rows: (item_id, qty, value). expiry: {رقم السطر: تاريخ}. المبالغ بعملة الفاتورة. النقل يُوزَّع على الأصناف بحسب القيمة."""
     party(con, supplier_id, 'supplier')
+    warehouse(con, warehouse_id)
     rate = rate_of(con, currency) if currency else None
     base = (lambda x: to_base(x, rate)) if currency else (lambda x: x)
     foreign_total = sum(r[2] for r in rows) + freight
@@ -233,23 +322,28 @@ def purchase(con, user, supplier_id, rows, paid, freight=0, currency=None):
     total = goods + freight
     need(rows and goods > 0, 'الفاتورة فارغة')
     paid_base = total if paid == foreign_total else min(total, base(paid))
-    out = cash_out_value(con, currency, paid)
+    out = cash_out_value(con, currency, paid, wallet)
     doc = new_doc(con, 'purchase', user, total, supplier_id, paid_base)
+    con.execute('UPDATE docs SET warehouse_id=?, wallet_id=? WHERE id=?', (warehouse_id, wallet, doc))
     set_currency(con, doc, currency, rate, foreign_total, paid)
     left = freight
     for n, (item_id, qty, value) in enumerate(rows):
         need(item(con, item_id)['kind'] == 'stock', 'لا يُشترى الصنف المركّب')
         extra = left if n == len(rows) - 1 else min(left, share(freight, value, goods))
         left -= extra
-        stock_in(con, item_id, qty, value + extra)
+        stock_in(con, item_id, qty, value + extra, warehouse_id)
+        add_batch(con, item_id, (expiry or {}).get(n), qty)
+        if qty:
+            con.execute('UPDATE items SET buy_price=? WHERE id=?', (share(value, 1000, qty), item_id))
         con.execute('INSERT INTO lines(doc_id,item_id,qty,amount,cost) VALUES(?,?,?,?,?)', (doc, item_id, qty, value, value + extra))
-    post(con, doc, [(STOCK, total, 0, None), (CASH, 0, out, None, currency, -paid),
+    post(con, doc, [(STOCK, total, 0, None), (CASH, 0, out, None, currency, -paid, wallet),
                     (SUPPLIERS, 0, total - paid_base, supplier_id, currency, -(foreign_total - paid)), fx_line(paid_base - out)])
     settle(con, doc)
     return doc
 
 
-def sale(con, user, rows, paid=None, customer_id=None, discount=0, client_ref=None, at=None, currency=None, rate=None):
+def sale(con, user, rows, paid=None, customer_id=None, discount=0, client_ref=None, at=None, currency=None, rate=None,
+         wallet=None, warehouse_id=MAIN):
     """rows: {item_id, qty (عدد × 1000), components: {component_id: مقدار العلبة الواحدة}}.
     السعر يحسبه الخادم. الاستثناء row['charged'] في المزامنة: سعر قُبض فعلاً دون اتصال، ويُعلَّم إن اختلف.
     client_ref يمنع تكرار الفاتورة عند إعادة الإرسال. at وقت البيع على الجهاز (UTC).
@@ -261,7 +355,10 @@ def sale(con, user, rows, paid=None, customer_id=None, discount=0, client_ref=No
     need(rows, 'الفاتورة فارغة')
     if customer_id is not None:
         party(con, customer_id, 'customer')
+    warehouse(con, warehouse_id)
+    check_wallet(con, wallet)
     doc = new_doc(con, 'sale', user, 0, customer_id, client_ref=client_ref)
+    con.execute('UPDATE docs SET warehouse_id=?, wallet_id=? WHERE id=?', (warehouse_id, wallet, doc))
     subtotal = cost_total = 0
     differs = False
     for row in rows:
@@ -286,7 +383,7 @@ def sale(con, user, rows, paid=None, customer_id=None, discount=0, client_ref=No
                 delta += (per - r['qty']) * r['extra_price']
                 if per:
                     total_qty = per * qty // 1000
-                    part = stock_out(con, r['component_id'], total_qty)
+                    part = stock_out(con, r['component_id'], total_qty, warehouse_id)
                     cost += part
                     moves.append((r['component_id'], total_qty, part))
                     used.append({'name': r['name'], 'qty': per})
@@ -296,7 +393,7 @@ def sale(con, user, rows, paid=None, customer_id=None, discount=0, client_ref=No
         else:
             need(not row.get('components'), 'الصنف ليس مركّباً')
             base = qty * it['pack_size'] if pack else qty
-            cost, details = stock_out(con, it['id'], base), it['note']
+            cost, details = stock_out(con, it['id'], base, warehouse_id), it['note']
             moves.append((it['id'], base, cost))
             if pack:
                 details = f"كرتون × {qty // 1000} (في الكرتون {it['pack_size']})"
@@ -322,6 +419,10 @@ def sale(con, user, rows, paid=None, customer_id=None, discount=0, client_ref=No
     need(0 <= paid <= foreign_total, 'المبلغ المدفوع غير صحيح')
     need(paid == foreign_total or customer_id is not None, 'البيع الآجل يتطلب اختيار العميل')
     paid_base = total if paid == foreign_total else min(total, to_base(paid, rate) if currency else paid)
+    if paid < foreign_total:
+        limit = party(con, customer_id, 'customer')['credit_limit']
+        need(not limit or balance(con, CUSTOMERS, customer_id) + total - paid_base <= limit,
+             f'يتجاوز سقف الدين للعميل ({limit / 100:,.0f})')
     notes = []
     if differs:
         notes.append('سعر البيع دون اتصال يختلف عن السعر الحالي')
@@ -331,7 +432,7 @@ def sale(con, user, rows, paid=None, customer_id=None, discount=0, client_ref=No
     set_currency(con, doc, currency, rate, foreign_total, paid)
     if at:
         con.execute("UPDATE docs SET created=MIN(datetime(?,'+3 hours'), datetime('now','+3 hours')) WHERE id=?", (at, doc))
-    post(con, doc, [(CASH, paid_base, 0, None, currency, paid),
+    post(con, doc, [(CASH, paid_base, 0, None, currency, paid, wallet),
                     (CUSTOMERS, total - paid_base, 0, customer_id, currency, foreign_total - paid),
                     (DISCOUNT, discount, 0, None), (SALES, 0, subtotal, None), (COGS, cost_total, 0, None), (STOCK, 0, cost_total, None)])
     return doc
@@ -356,6 +457,7 @@ def sync_sale(con, user, sale_data):
 
 def sale_return(con, user, line_id, qty, resellable=True, refund='cash', new_price=None):
     line = con.execute("""SELECT l.*, d.party_id, d.total AS doc_total, d.currency, d.rate, d.fx_total,
+        d.warehouse_id, d.wallet_id,
         (SELECT SUM(amount) FROM lines x WHERE x.doc_id=d.id) AS subtotal
         FROM lines l JOIN docs d ON d.id=l.doc_id WHERE l.id=? AND d.type='sale'""", (line_id,)).fetchone()
     need(line, 'سطر الفاتورة غير موجود')
@@ -375,7 +477,7 @@ def sale_return(con, user, line_id, qty, resellable=True, refund='cash', new_pri
     currency = line['currency']
     foreign = share(line['fx_total'], value, line['doc_total']) if currency else value
     if refund == 'cash':
-        out = cash_out_value(con, currency, foreign)
+        out = cash_out_value(con, currency, foreign, line['wallet_id'])
     else:
         need(line['party_id'] is not None, 'الفاتورة بدون عميل؛ رد القيمة نقداً')
     doc = new_doc(con, 'sale_return', user, value, line['party_id'], value if refund == 'cash' else 0)
@@ -387,13 +489,13 @@ def sale_return(con, user, line_id, qty, resellable=True, refund='cash', new_pri
         target = con.execute("INSERT INTO items(name,unit,kind,price,note) VALUES(?,'علبة','stock',?,?)",
                              (f"{it['name']} (مرتجع {doc})", price, note)).lastrowid
     if resellable:
-        stock_in(con, target, qty, cost)
+        stock_in(con, target, qty, cost, line['warehouse_id'] or MAIN)
     con.execute('UPDATE lines SET ret_qty=ret_qty+?, ret_amount=ret_amount+?, ret_cost=ret_cost+? WHERE id=?',
                 (qty, value, cost, line_id))
     con.execute('INSERT INTO lines(doc_id,item_id,qty,amount,cost) VALUES(?,?,?,?,?)', (doc, target, qty, value, cost))
     set_currency(con, doc, currency, line['rate'], foreign, foreign if refund == 'cash' else 0)
     if refund == 'cash':
-        money = [(CASH, 0, out, None, currency, -foreign), fx_line(value - out)]
+        money = [(CASH, 0, out, None, currency, -foreign, line['wallet_id']), fx_line(value - out)]
     else:
         money = [(CUSTOMERS, 0, value, line['party_id'], currency, -foreign)]
     post(con, doc, [(RETURNS, value, 0, None), *money, (STOCK if resellable else DAMAGE, cost, 0, None), (COGS, 0, cost, None)])
@@ -401,11 +503,12 @@ def sale_return(con, user, line_id, qty, resellable=True, refund='cash', new_pri
     return doc
 
 
-def voucher(con, user, type_, amount, party_id=None, memo=None, currency=None):
+def voucher(con, user, type_, amount, party_id=None, memo=None, currency=None, wallet=None):
     """receipt: قبض من عميل، payment: صرف لمورد، expense: مصروف، drawing: مسحوبات المالك. amount بعملة السند."""
     need(amount > 0, 'المبلغ غير صحيح')
     need(type_ in ('receipt', 'payment', 'expense', 'drawing'), 'نوع سند غير معروف')
     rate = rate_of(con, currency) if currency else None
+    check_wallet(con, wallet)
     if type_ in ('receipt', 'payment'):
         kind, account, sign = ('customer', CUSTOMERS, 1) if type_ == 'receipt' else ('supplier', SUPPLIERS, -1)
         party(con, party_id, kind)
@@ -417,45 +520,49 @@ def voucher(con, user, type_, amount, party_id=None, memo=None, currency=None):
             debt = (share(base, used, fx) if used else 0) + to_base(amount - used, rate)
         if type_ == 'receipt':
             value = to_base(amount, rate) if currency else amount
-            entries = [(CASH, value, 0, None, currency, amount), (CUSTOMERS, 0, debt, party_id, currency, -amount), fx_line(value - debt)]
+            entries = [(CASH, value, 0, None, currency, amount, wallet), (CUSTOMERS, 0, debt, party_id, currency, -amount), fx_line(value - debt)]
         else:
-            value = cash_out_value(con, currency, amount)
-            entries = [(SUPPLIERS, debt, 0, party_id, currency, amount), (CASH, 0, value, None, currency, -amount), fx_line(debt - value)]
+            value = cash_out_value(con, currency, amount, wallet)
+            entries = [(SUPPLIERS, debt, 0, party_id, currency, amount), (CASH, 0, value, None, currency, -amount, wallet), fx_line(debt - value)]
     else:
         party_id = None
-        value = cash_out_value(con, currency, amount)
-        entries = [(EXPENSES if type_ == 'expense' else DRAWINGS, value, 0, None), (CASH, 0, value, None, currency, -amount)]
+        value = cash_out_value(con, currency, amount, wallet)
+        entries = [(EXPENSES if type_ == 'expense' else DRAWINGS, value, 0, None), (CASH, 0, value, None, currency, -amount, wallet)]
     doc = new_doc(con, type_, user, value, party_id, value, memo)
     set_currency(con, doc, currency, rate, amount, amount)
+    con.execute('UPDATE docs SET wallet_id=? WHERE id=?', (wallet, doc))
     post(con, doc, entries)
     settle(con, doc)
     return doc
 
 
-def exchange(con, user, source, amount, target, received, memo=None):
-    """مصارفة بين صندوقين. source/target: None للعملة الأساسية."""
-    need(source != target, 'اختر عملتين مختلفتين')
+def exchange(con, user, source, amount, target, received, memo=None, source_wallet=None, target_wallet=None):
+    """مصارفة أو تحويل بين الصندوق والمحافظ. source/target: None للعملة الأساسية."""
+    need((source, source_wallet) != (target, target_wallet), 'اختر صندوقين أو عملتين مختلفتين')
+    need(source != target or amount == received, 'التحويل بنفس العملة يكون بنفس المبلغ؛ سجّل العمولة مصروفاً')
+    check_wallet(con, target_wallet)
     need(amount > 0 and received > 0, 'المبلغ غير صحيح')
     for code in (source, target):
         if code:
             rate_of(con, code)
-    out = cash_out_value(con, source, amount)
+    out = cash_out_value(con, source, amount, source_wallet)
     value = out if target else received
     doc = new_doc(con, 'exchange', user, value, memo=memo)
-    post(con, doc, [(CASH, value, 0, None, target, received), (CASH, 0, out, None, source, -amount), fx_line(value - out)])
+    post(con, doc, [(CASH, value, 0, None, target, received, target_wallet), (CASH, 0, out, None, source, -amount, source_wallet),
+                    fx_line(value - out)])
     settle(con, doc)
     return doc
 
 
 def purchase_return(con, user, line_id, qty, refund='account'):
-    line = con.execute("SELECT l.*, d.party_id, d.currency, d.rate FROM lines l JOIN docs d ON d.id=l.doc_id WHERE l.id=? AND d.type='purchase'",
+    line = con.execute("SELECT l.*, d.party_id, d.currency, d.rate, d.warehouse_id, d.wallet_id FROM lines l JOIN docs d ON d.id=l.doc_id WHERE l.id=? AND d.type='purchase'",
                        (line_id,)).fetchone()
     need(line, 'سطر الفاتورة غير موجود')
     left = line['qty'] - line['ret_qty']
     need(0 < qty <= left, 'كمية المرتجع أكبر من المشترى')
     need(refund in ('cash', 'account'), 'طريقة رد غير معروفة')
     value = line['amount'] - line['ret_amount'] if qty == left else share(line['amount'], qty, line['qty'])
-    cost = stock_out(con, line['item_id'], qty)
+    cost = stock_out(con, line['item_id'], qty, line['warehouse_id'] or MAIN)
     doc = new_doc(con, 'purchase_return', user, value, line['party_id'], value if refund == 'cash' else 0)
     currency = line['currency']
     foreign = to_fx(value, line['rate']) if currency else value
@@ -463,7 +570,7 @@ def purchase_return(con, user, line_id, qty, refund='account'):
     con.execute('UPDATE lines SET ret_qty=ret_qty+?, ret_amount=ret_amount+? WHERE id=?', (qty, value, line_id))
     con.execute('INSERT INTO lines(doc_id,item_id,qty,amount,cost) VALUES(?,?,?,?,?)', (doc, line['item_id'], qty, value, cost))
     if refund == 'cash':
-        money = (CASH, value, 0, None, currency, foreign)
+        money = (CASH, value, 0, None, currency, foreign, line['wallet_id'])
     else:
         money = (SUPPLIERS, value, 0, line['party_id'], currency, foreign)
     diff = cost - value  # فرق المتوسط أو النقل غير المسترد
@@ -472,38 +579,40 @@ def purchase_return(con, user, line_id, qty, refund='account'):
     return doc
 
 
-def stocktake(con, user, counts):
+def stocktake(con, user, counts, warehouse_id=MAIN):
     """counts: (item_id, الكمية الفعلية)."""
     need(counts and len({c[0] for c in counts}) == len(counts), 'أدخل الأصناف دون تكرار')
+    warehouse(con, warehouse_id)
     doc = new_doc(con, 'stocktake', user, 0)
     entries = []
     for item_id, actual in counts:
         it = item(con, item_id)
         need(it['kind'] == 'stock' and actual >= 0, 'كمية غير صحيحة')
-        diff = actual - it['qty']
+        diff = actual - stock_at(con, item_id, warehouse_id)
         if diff < 0:
-            cost = stock_out(con, item_id, -diff)
+            cost = stock_out(con, item_id, -diff, warehouse_id)
             entries += [(DAMAGE, cost, 0, None), (STOCK, 0, cost, None)]
         elif diff > 0:
             value = share(it['value'], diff, it['qty']) if it['qty'] else 0
-            stock_in(con, item_id, diff, value)
+            stock_in(con, item_id, diff, value, warehouse_id)
             entries += [(STOCK, value, 0, None), (OTHER_INCOME, 0, value, None)]
     post(con, doc, entries)
     return doc
 
 
-def cash_count(con, user, counted, currency=None):
+def cash_count(con, user, counted, currency=None, wallet=None):
     need(counted >= 0, 'المبلغ غير صحيح')
     rate = rate_of(con, currency) if currency else None
-    diff = counted - on_hand(con, currency)
+    check_wallet(con, wallet)
+    diff = counted - on_hand(con, currency, wallet)
     doc = new_doc(con, 'cash_count', user, 0)
     set_currency(con, doc, currency, rate, counted, counted)
     if diff < 0:
-        value = cash_out_value(con, currency, -diff)
-        post(con, doc, [(DAMAGE, value, 0, None), (CASH, 0, value, None, currency, diff)])
+        value = cash_out_value(con, currency, -diff, wallet)
+        post(con, doc, [(DAMAGE, value, 0, None), (CASH, 0, value, None, currency, diff, wallet)])
     else:
         value = to_base(diff, rate) if currency else diff
-        post(con, doc, [(CASH, value, 0, None, currency, diff), (OTHER_INCOME, 0, value, None)])
+        post(con, doc, [(CASH, value, 0, None, currency, diff, wallet), (OTHER_INCOME, 0, value, None)])
     settle(con, doc)
     return doc
 

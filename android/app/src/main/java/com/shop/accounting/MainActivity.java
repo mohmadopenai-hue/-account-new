@@ -25,6 +25,9 @@ import android.widget.TextView;
 import android.widget.Toast;
 
 import com.chaquo.python.PyObject;
+import com.google.zxing.integration.android.IntentIntegrator;
+import com.google.zxing.integration.android.IntentResult;
+import org.json.JSONObject;
 import com.chaquo.python.Python;
 import com.chaquo.python.android.AndroidPlatform;
 
@@ -214,6 +217,29 @@ public class MainActivity extends Activity {
 
     private class Bridge {
         @JavascriptInterface
+        public void scan() {
+            runOnUiThread(() -> new IntentIntegrator(MainActivity.this)
+                    .setPrompt(getString(R.string.scan_prompt))
+                    .setBeepEnabled(true)
+                    .initiateScan());
+        }
+
+        /** يفتح واتساب أو الرسائل بنص الفاتورة؛ المستخدم هو من يضغط إرسال. */
+        @JavascriptInterface
+        public void share(String channel, String phone, String text) {
+            runOnUiThread(() -> {
+                Intent intent = "sms".equals(channel)
+                        ? new Intent(Intent.ACTION_SENDTO, Uri.parse("smsto:" + Uri.encode(phone))).putExtra("sms_body", text)
+                        : new Intent(Intent.ACTION_VIEW, Uri.parse("https://wa.me/" + Uri.encode(phone) + "?text=" + Uri.encode(text)));
+                try {
+                    startActivity(intent);
+                } catch (android.content.ActivityNotFoundException missing) {
+                    toast(getString(R.string.no_app));
+                }
+            });
+        }
+
+        @JavascriptInterface
         public boolean isLocal() {
             return isLocalMode();
         }
@@ -265,6 +291,13 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onActivityResult(int request, int result, Intent data) {
+        IntentResult scanned = IntentIntegrator.parseActivityResult(request, result, data);
+        if (scanned != null) {
+            if (scanned.getContents() != null) {
+                web.evaluateJavascript("window.onScan && window.onScan(" + JSONObject.quote(scanned.getContents()) + ")", null);
+            }
+            return;
+        }
         super.onActivityResult(request, result, data);
         if (result != RESULT_OK || data == null || data.getData() == null) {
             return;
