@@ -1,5 +1,6 @@
 plugins {
     id 'com.android.application'
+    id 'com.chaquo.python'
 }
 
 def keystore = System.getenv('KEYSTORE_FILE')
@@ -13,7 +14,11 @@ android {
         minSdk 24
         targetSdk 34
         versionCode((System.getenv('GITHUB_RUN_NUMBER') ?: '1').toInteger())
-        versionName '0.1.' + (System.getenv('GITHUB_RUN_NUMBER') ?: '1')
+        versionName '0.2.' + (System.getenv('GITHUB_RUN_NUMBER') ?: '1')
+
+        ndk {
+            abiFilters 'arm64-v8a', 'armeabi-v7a', 'x86_64'
+        }
     }
 
     // الشاشات مصدرها مجلد واحد يستخدمه الويب والتطبيق
@@ -46,5 +51,25 @@ android {
     compileOptions {
         sourceCompatibility JavaVersion.VERSION_17
         targetCompatibility JavaVersion.VERSION_17
+    }
+}
+
+// بايثون داخل التطبيق: نفس كود الخادم الموجود في مجلد app
+chaquopy {
+    defaultConfig {
+        version '3.11'
+        extractPackages 'app'  // ملفات الشاشات تُقرأ من القرص
+        pip {
+            install 'fastapi==0.115.6'
+            install 'pydantic==1.10.22'
+            install 'starlette==0.41.3'
+            install 'uvicorn==0.34.0'
+        }
+    }
+    sourceSets {
+        main {
+            srcDirs = ['../..']
+            include 'app/**'
+        }
     }
 }

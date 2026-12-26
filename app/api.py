@@ -21,6 +21,11 @@ from . import core, db
 MAX = 10**12
 
 
+def dump(model):
+    """يعمل مع pydantic 2 على الخادم، ومع pydantic 1 داخل الهاتف."""
+    return model.model_dump() if hasattr(model, 'model_dump') else model.dict()
+
+
 def hash_pin(pin, salt):
     return hashlib.pbkdf2_hmac('sha256', pin.encode(), salt, 200_000)
 
@@ -298,7 +303,7 @@ def create_app(path=None):
 
     @app.post('/api/exchange')
     def exchange(body: Exchange, con=Depends(get_db), user=Depends(manager)):
-        return write(con, core.exchange, user['id'], **body.model_dump())
+        return write(con, core.exchange, user['id'], **dump(body))
 
     @app.get('/api/items')
     def items(con=Depends(get_db), user=Depends(current)):
@@ -322,7 +327,7 @@ def create_app(path=None):
 
     @app.post('/api/items/{item_id}')
     def set_item(item_id: int, body: ItemDetails, con=Depends(get_db), user=Depends(manager)):
-        return write(con, core.set_item, item_id, **body.model_dump())
+        return write(con, core.set_item, item_id, **dump(body))
 
     @app.post('/api/sales/{doc_id}/void')
     def void_sale(doc_id: int, body: VoidSale, con=Depends(get_db), user=Depends(manager)):
@@ -330,18 +335,18 @@ def create_app(path=None):
 
     @app.get('/api/settings')
     def settings(con=Depends(get_db), user=Depends(current)):
-        return {**Shop().model_dump(), **dict(con.execute('SELECT key,value FROM settings').fetchall())}
+        return {**dump(Shop()), **dict(con.execute('SELECT key,value FROM settings').fetchall())}
 
     @app.post('/api/settings')
     def save_settings(body: Shop, con=Depends(get_db), user=Depends(manager)):
         with db.transaction(con):
             con.executemany('INSERT INTO settings VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',
-                            list(body.model_dump().items()))
+                            list(dump(body).items()))
         return body
 
     @app.post('/api/composites')
     def add_composite(body: NewComposite, con=Depends(get_db), user=Depends(manager)):
-        return write(con, core.add_composite, body.name, body.price, [c.model_dump() for c in body.components], body.allow_edit)
+        return write(con, core.add_composite, body.name, body.price, [dump(c) for c in body.components], body.allow_edit)
 
     @app.post('/api/opening')
     def opening(body: Opening, con=Depends(get_db), user=Depends(manager)):
@@ -360,7 +365,7 @@ def create_app(path=None):
     def sale(body: Sale, con=Depends(get_db), user=Depends(current)):
         if body.discount and user['role'] != 'manager':
             raise HTTPException(403, 'الخصم يحتاج صلاحية المدير')
-        return write(con, core.sale, user['id'], [r.model_dump() for r in body.rows],
+        return write(con, core.sale, user['id'], [dump(r) for r in body.rows],
                      body.paid, body.customer_id, body.discount, body.client_ref,
                      currency=body.currency)
 
@@ -368,7 +373,7 @@ def create_app(path=None):
     def sync(body: OfflineSale, con=Depends(get_db), user=Depends(current)):
         if body.discount and user['role'] != 'manager':
             raise HTTPException(403, 'الخصم يحتاج صلاحية المدير')
-        return core.sync_sale(con, user['id'], body.model_dump())
+        return core.sync_sale(con, user['id'], dump(body))
 
     @app.get('/api/held')
     def held(con=Depends(get_db), user=Depends(manager)):
@@ -413,7 +418,7 @@ def create_app(path=None):
 
     @app.post('/api/purchase-returns')
     def purchase_return(body: PurchaseReturn, con=Depends(get_db), user=Depends(manager)):
-        return write(con, core.purchase_return, user['id'], **body.model_dump())
+        return write(con, core.purchase_return, user['id'], **dump(body))
 
     @app.post('/api/stocktake')
     def stocktake(body: Stocktake, con=Depends(get_db), user=Depends(manager)):
@@ -461,7 +466,7 @@ def create_app(path=None):
 
     @app.post('/api/returns')
     def sale_return(body: Return, con=Depends(get_db), user=Depends(manager)):
-        return write(con, core.sale_return, user['id'], **body.model_dump())
+        return write(con, core.sale_return, user['id'], **dump(body))
 
     @app.post('/api/vouchers')
     def voucher(body: Voucher, con=Depends(get_db), user=Depends(current)):

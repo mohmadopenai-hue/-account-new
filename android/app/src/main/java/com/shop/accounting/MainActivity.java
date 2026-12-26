@@ -1,7 +1,9 @@
 package com.shop.accounting;
 
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.content.Context;
+import android.content.Intent;
 import android.content.SharedPreferences;
 import android.net.Uri;
 import android.os.Bundle;
@@ -22,15 +24,30 @@ import android.widget.LinearLayout;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import com.chaquo.python.PyObject;
+import com.chaquo.python.Python;
+import com.chaquo.python.android.AndroidPlatform;
+
+import java.io.File;
+import java.io.FileInputStream;
 import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.text.SimpleDateFormat;
+import java.util.Date;
+import java.util.Locale;
 
 /**
- * يعرض شاشات البرنامج المحفوظة داخل التطبيق على أنها صادرة من عنوان خادم المحل،
- * فتفتح دون شبكة، وتذهب طلبات /api إلى الخادم الحقيقي.
+ * وضعان: البرنامج كامل داخل الهاتف (الافتراضي)، أو الربط بخادم المحل.
+ * في وضع الخادم تُعرض الشاشات المحفوظة داخل التطبيق فتفتح دون شبكة، وتذهب طلبات /api إلى الخادم.
  */
 public class MainActivity extends Activity {
     private static final String PREFS = "shop";
     private static final String SERVER = "server";
+    private static final int PORT = 8756;
+    private static final String LOCAL = "http://127.0.0.1:" + PORT;
+    private static final int SAVE_BACKUP = 1;
+    private static final int OPEN_BACKUP = 2;
 
     private WebView web;
     private Uri server;
@@ -40,10 +57,40 @@ public class MainActivity extends Activity {
         super.onCreate(savedInstanceState);
         String saved = preferences().getString(SERVER, null);
         if (saved == null) {
-            showSetup("");
+            showLocal();
         } else {
             showWeb(saved);
         }
+    }
+
+    /** يشغّل بايثون والخادم المحلي في الخلفية، ثم يعرض الشاشات. */
+    private void showLocal() {
+        TextView wait = new TextView(this);
+        wait.setText(R.string.starting);
+        wait.setTextSize(20);
+        wait.setGravity(android.view.Gravity.CENTER);
+        setContentView(wait);
+        new Thread(() -> {
+            try {
+                device().callAttr("start", new File(getFilesDir(), "shop.db").getAbsolutePath(), PORT);
+                runOnUiThread(() -> showWeb(LOCAL));
+            } catch (RuntimeException failed) {
+                runOnUiThread(() -> wait.setText(failed.getMessage()));
+            }
+        }).start();
+    }
+
+    private PyObject device() {
+        synchronized (MainActivity.class) {
+            if (!Python.isStarted()) {
+                Python.start(new AndroidPlatform(getApplicationContext()));
+            }
+        }
+        return Python.getInstance().getModule("app.device");
+    }
+
+    private boolean isLocalMode() {
+        return server != null && LOCAL.equals(server.toString());
     }
 
     private SharedPreferences preferences() {
@@ -83,11 +130,16 @@ public class MainActivity extends Activity {
         address.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
         address.setHint(R.string.server_hint);
         address.setTextDirection(View.TEXT_DIRECTION_LTR);
-        address.setText(current);
+        address.setText(LOCAL.equals(current) ? "" : current);
 
         Button save = new Button(this);
         save.setText(R.string.save);
         save.setOnClickListener(view -> {
+            if (address.getText().toString().trim().isEmpty()) {
+                preferences().edit().remove(SERVER).apply();
+                showLocal();
+                return;
+            }
             String url = normalize(address.getText().toString());
             if (url == null) {
                 Toast.makeText(this, R.string.bad_address, Toast.LENGTH_LONG).show();
@@ -138,7 +190,7 @@ public class MainActivity extends Activity {
         @Override
         public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
             Uri uri = request.getUrl();
-            if (!"GET".equals(request.getMethod()) || !sameServer(uri) || uri.getPath() == null) {
+            if (isLocalMode() || !"GET".equals(request.getMethod()) || !sameServer(uri) || uri.getPath() == null) {
                 return null;
             }
             switch (uri.getPath()) {
@@ -162,6 +214,34 @@ public class MainActivity extends Activity {
 
     private class Bridge {
         @JavascriptInterface
+        public boolean isLocal() {
+            return isLocalMode();
+        }
+
+        @JavascriptInterface
+        public void backup() {
+            runOnUiThread(() -> {
+                String day = new SimpleDateFormat("yyyy-MM-dd", Locale.US).format(new Date());
+                Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT)
+                        .addCategory(Intent.CATEGORY_OPENABLE)
+                        .setType("application/octet-stream")
+                        .putExtra(Intent.EXTRA_TITLE, "shop-backup-" + day + ".db");
+                startActivityForResult(intent, SAVE_BACKUP);
+            });
+        }
+
+        @JavascriptInterface
+        public void restore() {
+            runOnUiThread(() -> new AlertDialog.Builder(MainActivity.this)
+                    .setMessage(R.string.restore_warning)
+                    .setPositiveButton(R.string.choose_file, (dialog, which) -> startActivityForResult(
+                            new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*"),
+                            OPEN_BACKUP))
+                    .setNegativeButton(R.string.cancel, null)
+                    .show());
+        }
+
+        @JavascriptInterface
         public void print() {
             runOnUiThread(() -> {
                 PrintManager manager = (PrintManager) getSystemService(Context.PRINT_SERVICE);
@@ -181,6 +261,57 @@ public class MainActivity extends Activity {
                 showSetup(server.toString());
             }));
         }
+    }
+
+    @Override
+    protected void onActivityResult(int request, int result, Intent data) {
+        super.onActivityResult(request, result, data);
+        if (result != RESULT_OK || data == null || data.getData() == null) {
+            return;
+        }
+        Uri chosen = data.getData();
+        File temp = new File(getCacheDir(), "backup.db");
+        try {
+            temp.delete();
+            if (request == SAVE_BACKUP) {
+                device().callAttr("backup", temp.getAbsolutePath());
+                try (InputStream in = new FileInputStream(temp);
+                     OutputStream out = getContentResolver().openOutputStream(chosen, "w")) {
+                    copy(in, out);
+                }
+                toast(getString(R.string.backup_saved));
+            } else if (request == OPEN_BACKUP) {
+                try (InputStream in = getContentResolver().openInputStream(chosen);
+                     OutputStream out = new java.io.FileOutputStream(temp)) {
+                    copy(in, out);
+                }
+                String error = device().callAttr("restore", temp.getAbsolutePath()).toString();
+                if (!error.isEmpty()) {
+                    toast(error);
+                    return;
+                }
+                toast(getString(R.string.restored));
+                web.evaluateJavascript("localStorage.clear(); location.replace('/')", null);
+            }
+        } catch (IOException | RuntimeException failed) {
+            toast(getString(R.string.file_failed));
+        } finally {
+            temp.delete();
+        }
+    }
+
+    private static void copy(InputStream in, OutputStream out) throws IOException {
+        if (in == null || out == null) {
+            throw new IOException("تعذر فتح الملف");
+        }
+        byte[] buffer = new byte[65536];
+        for (int n = in.read(buffer); n > 0; n = in.read(buffer)) {
+            out.write(buffer, 0, n);
+        }
+    }
+
+    private void toast(String text) {
+        Toast.makeText(this, text, Toast.LENGTH_LONG).show();
     }
 
     @Override

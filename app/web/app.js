@@ -5,6 +5,7 @@ const keep = (k, v) => localStorage.setItem('shop.' + k, JSON.stringify(v));
 let token = load('token', ''), role = load('role', ''), me = load('me', '');
 const CACHED = ['items', 'parties?kind=customer', 'settings', 'currencies'];  // ما يلزم للبيع دون اتصال
 const native = window.AndroidShop;  // موجود داخل تطبيق الأندرويد فقط
+const onPhone = () => !!native && native.isLocal();  // التطبيق يعمل وحده دون خادم
 const printPage = () => (native ? native.print() : window.print());
 function timeout(ms) { const c = new AbortController(); setTimeout(() => c.abort(), ms); return c.signal; }
 async function prefetch() { try { for (const path of CACHED) await api(path); } catch { /* تبقى النسخة المحفوظة */ } }
@@ -127,14 +128,27 @@ const balances = p => [money(p.balance), ...Object.entries(p.foreign || {}).map(
 const screens = {};
 const screen = (name, title, fn, managerOnly) => { screens[name] = {title, fn, managerOnly}; };
 
-function loginScreen(v) {
+async function setupScreen(v) {
+  const [a, name] = input('اسم المدير'), [b, pin] = input('الرمز السري (6 خانات أو أكثر)', 'password'), [c, again] = input('أعد كتابة الرمز', 'password');
+  const demo = el('input', {type: 'checkbox'});
+  v.append(card('أول تشغيل: أنشئ حساب المدير. احفظ الرمز، فلا يمكن استرجاعه.', a, b, c,
+    el('label', null, demo, ' إضافة بيانات تجريبية (للتجربة فقط)'),
+    button('إنشاء الحساب', async () => {
+      need(pin.value === again.value, 'الرمزان غير متطابقين');
+      await api('setup', {name: name.value.trim(), pin: pin.value, demo: demo.checked});
+      const r = await api('login', {name: name.value.trim(), pin: pin.value});
+      setSession(r.token, r.role, name.value.trim()); location.hash = 'home'; await render(); prefetch();
+    })), button('لدي نسخة احتياطية', () => native.restore(), true));
+}
+async function loginScreen(v) {
+  if (onPhone() && (await api('setup')).needed) return setupScreen(v);
   const [a, name] = input('اسم المستخدم'), [b, pin] = input('الرمز السري', 'password');
   const go = button('دخول', async () => {
     const r = await api('login', {name: name.value, pin: pin.value});
     setSession(r.token, r.role, name.value); location.hash = 'home'; render(); flush().then(prefetch);
   });
   pin.onkeydown = e => { if (e.key === 'Enter') go.click(); };
-  v.append(card(a, b, go), native && button('عنوان الخادم', () => native.settings(), true));
+  v.append(card(a, b, go), native && button(onPhone() ? 'الربط بخادم المحل' : 'عنوان الخادم', () => native.settings(), true));
 }
 
 screen('home', 'الرئيسية', async v => {
@@ -156,7 +170,7 @@ screen('home', 'الرئيسية', async v => {
     button('خروج', () => {
       if (queue().length && !confirm('توجد فواتير لم تُزامن. ستبقى محفوظة على هذا الجهاز حتى تدخل بنفس الاسم. خروج؟')) return;
       setSession('', '', ''); location.hash = ''; render(); }, true),
-    native && button('عنوان الخادم', () => native.settings(), true));
+    native && button(onPhone() ? 'الربط بخادم المحل' : 'عنوان الخادم', () => native.settings(), true));
 });
 
 async function shopHeader() {
@@ -597,6 +611,8 @@ screen('users', 'المستخدمون', async v => {
 }, true);
 
 screen('backup', 'النسخ الاحتياطي', v => {
+  if (onPhone()) return v.append(card('بياناتك محفوظة في هذا الهاتف فقط. احفظ نسخة كل يوم خارجه (Google Drive مثلاً)، ولا تشاركها.',
+    button('حفظ نسخة احتياطية', () => native.backup()), button('استرجاع نسخة', () => native.restore(), true)));
   if (native) return v.append(card('نزّل النسخة الاحتياطية من حاسوب المحل عبر المتصفح.'));
   v.append(card('احفظ الملف خارج هذا الجهاز. يحتوي كل بيانات المحل، فلا تشاركه.', button('تنزيل نسخة الآن', async () => {
     const res = await fetch('/api/backup', {headers: {Authorization: 'Bearer ' + token}});
@@ -635,7 +651,7 @@ async function render() {
   $('view').replaceChildren(view);
   $('title').textContent = s ? s.title : 'تسجيل الدخول';
   $('back').hidden = !s || s === screens.home;
-  if (!s) return loginScreen(view);
+  if (!s) return loginScreen(view).catch(x => note(x.message));
   if (s.managerOnly && role !== 'manager') return note('تحتاج صلاحية المدير');
   try { await s.fn(view, ...args); } catch (x) { if (mine === turn) note(x.message); }
 }
