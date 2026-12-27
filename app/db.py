@@ -52,6 +52,7 @@ NEW_COLUMNS = {
               'pack_barcode TEXT', 'min_qty INTEGER NOT NULL DEFAULT 0',
               'category TEXT', 'buy_price INTEGER NOT NULL DEFAULT 0'],
     'parties': ['credit_limit INTEGER NOT NULL DEFAULT 0'],
+    'users': ['perms TEXT'],
     'docs': ['voided_by INTEGER', 'currency TEXT', 'rate INTEGER', 'fx_total INTEGER', 'fx_paid INTEGER', 'warehouse_id INTEGER', 'wallet_id INTEGER'],
     'journal': ['currency TEXT', 'fx INTEGER NOT NULL DEFAULT 0', 'wallet INTEGER'],
 }

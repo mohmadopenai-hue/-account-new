@@ -675,3 +675,32 @@ def statements(con, start=None, end=None):
     return {'revenue': revenue, 'expenses': expenses, 'net_profit': revenue - expenses,
             'assets': total(to_date, 'asset', 1), 'liabilities': total(to_date, 'liability', -1),
             'equity': total(to_date, 'equity', -1) + retained}
+
+
+def report(con, start, end):
+    """تقرير الفترة (شاملاً اليومين)."""
+    period = (start, end)
+    docs = [dict(r) for r in con.execute(
+        'SELECT d.id,d.type,d.total,d.paid,d.memo,d.created,d.voided_by,d.currency,d.fx_total,p.name AS party,w.name AS wallet '
+        'FROM docs d LEFT JOIN parties p ON p.id=d.party_id LEFT JOIN wallets w ON w.id=d.wallet_id '
+        'WHERE date(d.created) BETWEEN ? AND ? ORDER BY d.id', period)]
+    items = {}
+    for r in con.execute(
+            "SELECT i.name, i.unit, l.qty, l.ret_qty, l.amount, l.ret_amount, l.cost, l.ret_cost, d.total, "
+            "(SELECT SUM(amount) FROM lines x WHERE x.doc_id=d.id) AS subtotal "
+            "FROM lines l JOIN docs d ON d.id=l.doc_id JOIN items i ON i.id=l.item_id "
+            "WHERE d.type='sale' AND d.voided_by IS NULL AND date(d.created) BETWEEN ? AND ?", period):
+        row = items.setdefault(r['name'], {'name': r['name'], 'unit': r['unit'], 'qty': 0, 'sales': 0, 'cost': 0})
+        row['qty'] += r['qty'] - r['ret_qty']
+        row['sales'] += share(r['amount'], r['total'], r['subtotal']) - r['ret_amount']  # بعد الخصم والمرتجع
+        row['cost'] += r['cost'] - r['ret_cost']
+    for row in items.values():
+        row['profit'] = row['sales'] - row['cost']
+    stock = [dict(r) for r in con.execute("SELECT name, unit, qty, value FROM items WHERE kind='stock' ORDER BY name")]
+    debts = [dict(r) for r in con.execute(
+        'SELECT p.name, p.kind, p.phone, SUM(CASE WHEN p.kind=\'customer\' THEN j.debit-j.credit ELSE j.credit-j.debit END) AS amount '
+        'FROM journal j JOIN parties p ON p.id=j.party_id WHERE j.account IN (?,?) GROUP BY p.id HAVING amount<>0 ORDER BY amount DESC',
+        (CUSTOMERS, SUPPLIERS))]
+    totals = statements(con, start, end)
+    return {'docs': docs, 'items': sorted(items.values(), key=lambda r: -r['profit']), 'stock': stock, 'debts': debts,
+            'revenue': totals['revenue'], 'expenses': totals['expenses'], 'net_profit': totals['net_profit']}

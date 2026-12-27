@@ -2,7 +2,8 @@
 const $ = id => document.getElementById(id);
 const load = (k, d) => { try { return JSON.parse(localStorage.getItem('shop.' + k)) ?? d; } catch { return d; } };
 const keep = (k, v) => localStorage.setItem('shop.' + k, JSON.stringify(v));
-let token = load('token', ''), role = load('role', ''), me = load('me', '');
+let token = load('token', ''), role = load('role', ''), me = load('me', ''), perms = load('perms', []);
+const can = (...names) => role === 'manager' || names.some(n => perms.includes(n));
 const CACHED = ['items', 'parties?kind=customer', 'settings', 'currencies', 'wallets', 'warehouses'];  // ما يلزم للبيع دون اتصال
 const native = window.AndroidShop;  // موجود داخل تطبيق الأندرويد فقط
 const onPhone = () => !!native && native.isLocal();  // التطبيق يعمل وحده دون خادم
@@ -24,7 +25,23 @@ const uuid = () => (crypto.randomUUID ? crypto.randomUUID() : Date.now() + '-' +
 const TYPES = {sale: 'بيع', sale_return: 'مرتجع مبيعات', purchase: 'شراء', purchase_return: 'مرتجع مشتريات', receipt: 'سند قبض',
   payment: 'سند صرف', void: 'إلغاء فاتورة', exchange: 'مصارفة', expense: 'مصروف', drawing: 'مسحوبات', opening: 'قيد افتتاحي', stock_add: 'رصيد صنف جديد', transfer: 'تحويل مخزني', manual: 'قيد يدوي', stocktake: 'جرد', cash_count: 'عدّ الصندوق'};
 
-function note(text, ok) { $('msg').textContent = text; $('msg').className = ok ? 'ok' : ''; }
+let noteTimer;
+function note(text, ok) {
+  clearTimeout(noteTimer);
+  $('msg').textContent = text; $('msg').className = ok ? 'ok' : '';
+  if (text) noteTimer = setTimeout(() => { $('msg').textContent = ''; }, ok ? 3000 : 7000);
+}
+function setPerms(list) { perms = list || []; keep('perms', perms); }
+function applyTheme(s = load('settings', {})) {
+  const root = document.documentElement, color = s.color || '#0F5D58';
+  root.style.setProperty('--main', color);
+  root.style.setProperty('--tint', color + '22');
+  root.style.setProperty('--font', s.font === 'system' ? 'system-ui' : `'${s.font || 'cairo'}'`);
+  root.style.fontSize = (s.size || 16) + 'px';
+  // الشعار خلفية مائية خفيفة عند الطباعة
+  $('watermark').src = s.watermark && s.logo ? s.logo : '';
+  $('watermark').hidden = !(s.watermark && s.logo);
+}
 
 const offlineError = () => Object.assign(new Error('لا يوجد اتصال بالخادم. هذه العملية تحتاج اتصالاً.'), {offline: true});
 function setSession(t, r, name) { token = t; role = r; me = name; keep('token', t); keep('role', r); keep('me', name); }
@@ -175,7 +192,9 @@ const balances = p => [money(p.balance), ...Object.entries(p.foreign || {}).map(
 
 // ---------- الشاشات ----------
 const screens = {};
-const screen = (name, title, fn, managerOnly) => { screens[name] = {title, fn, managerOnly}; };
+// need: الصلاحيات التي تكفي إحداها؛ 'manager' للمدير وحده
+const screen = (name, title, fn, ...need) => { screens[name] = {title, fn, need}; };
+const allowed = s => !s.need.length || can(...s.need);
 
 async function setupScreen(v) {
   const [a, name] = input('اسم المدير'), [b, pin] = input('الرمز السري (6 خانات أو أكثر)', 'password'), [c, again] = input('أعد كتابة الرمز', 'password');
@@ -186,7 +205,7 @@ async function setupScreen(v) {
       need(pin.value === again.value, 'الرمزان غير متطابقين');
       await api('setup', {name: name.value.trim(), pin: pin.value, demo: demo.checked});
       const r = await api('login', {name: name.value.trim(), pin: pin.value});
-      setSession(r.token, r.role, name.value.trim()); location.hash = 'home'; await render(); prefetch();
+      setSession(r.token, r.role, name.value.trim()); setPerms(r.perms); location.hash = 'home'; await render(); prefetch();
     })), button('لدي نسخة احتياطية', () => native.restore(), true));
 }
 async function loginScreen(v) {
@@ -194,101 +213,140 @@ async function loginScreen(v) {
   const [a, name] = input('اسم المستخدم'), [b, pin] = input('الرمز السري', 'password');
   const go = button('دخول', async () => {
     const r = await api('login', {name: name.value, pin: pin.value});
-    setSession(r.token, r.role, name.value); location.hash = 'home'; render(); flush().then(prefetch);
+    setSession(r.token, r.role, name.value); setPerms(r.perms); location.hash = 'home'; render(); flush().then(prefetch).then(() => applyTheme());
   });
   pin.onkeydown = e => { if (e.key === 'Enter') go.click(); };
   v.append(card(a, b, go), native && button(onPhone() ? 'الربط بخادم المحل' : 'عنوان الخادم', () => native.settings(), true));
 }
 
+const GROUPS = [
+  ['المبيعات', '#1B7F5B', [['sale', 'فاتورة مبيعات', '🛒'], ['invoices', 'الفواتير والمرتجع', '🧾'], ['customers', 'العملاء', '👥']]],
+  ['المشتريات', '#2563A8', [['purchase', 'فاتورة مشتريات', '📥'], ['purchases', 'المشتريات ومرتجعها', '📑'], ['suppliers', 'الموردون', '🚚']]],
+  ['الأصناف والمخازن', '#8A5A00', [['newitem', 'إضافة صنف', '➕'], ['items', 'الأصناف', '📦'], ['composite', 'صنف مركّب', '🧪'], ['warehouses', 'المخازن', '🏬'],
+    ['stocktake', 'الجرد', '📋'], ['labels', 'طباعة باركود و QR', '🏷️'], ['expiry', 'تواريخ الانتهاء', '⏳']]],
+  ['الصندوق والمحافظ', '#6B3FA0', [['vouchers', 'السندات', '💵'], ['wallets', 'المحافظ', '👛'], ['exchange', 'مصارفة وتحويل', '🔁'], ['cash', 'عدّ الصندوق', '🧮'], ['currencies', 'العملات', '💱']]],
+  ['التقارير والمحاسبة', '#A8432A', [['reports', 'التقارير', '📊'], ['income', 'قائمة الدخل', '📈'], ['trial', 'ميزان المراجعة', '⚖️'], ['ledger', 'دفتر الأستاذ', '📒'],
+    ['journal', 'سند قيد', '✍️'], ['opening', 'أرصدة افتتاحية', '🏁']]],
+  ['الإعدادات', '#475569', [['shop', 'المحل والمظهر', '🎨'], ['users', 'المستخدمون', '🔐'], ['backup', 'النسخ الاحتياطي', '💾'], ['sync', 'المزامنة', '🔄']]]];
+
 screen('home', 'الرئيسية', async v => {
+  const me_ = await api('me').catch(() => null);
+  if (me_) { role = me_.role; keep('role', role); setPerms(me_.perms); }
   const d = await api('dashboard').catch(x => { if (!x.offline) throw x; return null; });
-  v.append(d ? card(row('مبيعات اليوم', money(d.sales)), d.cash !== undefined && row('الصندوق', money(d.cash)),
-    d.profit !== undefined && row('صافي ربح اليوم', money(d.profit))) : card('تعمل الآن دون اتصال. البيع متاح.'));
-  if (d && d.foreign_cash) {
+  if (d) {
     await currencies();
-    for (const [c, value] of Object.entries(d.foreign_cash)) v.append(card(row(`صندوق ${curName(c)}`, money(value))));
-    if (d.wallets?.length) v.append(card(d.wallets.map(w => row(`محفظة ${w.name}${w.currency ? ' — ' + curName(w.currency) : ''}`, money(w.amount)))));
-  }
+    const stats = [['🛒', 'مبيعات اليوم', d.sales, '#1B7F5B'], d.cash !== undefined && ['💵', 'الصندوق', d.cash, '#2563A8'],
+      ...Object.entries(d.foreign_cash || {}).map(([c, x]) => ['💱', `صندوق ${curName(c)}`, x, '#0E7490']),
+      ...(d.wallets || []).map(w => ['👛', `${w.name}${w.currency ? ' — ' + curName(w.currency) : ''}`, w.amount, '#6B3FA0']),
+      d.expenses !== undefined && ['🧾', 'مصروفات اليوم', d.expenses, '#A8432A'], d.returns !== undefined && ['↩️', 'مرتجع اليوم', d.returns, '#8A5A00'],
+      d.profit !== undefined && ['📈', 'ربح اليوم', d.profit, '#166534']].filter(Boolean);
+    const strip = el('div', {className: 'stats'}, stats.map(([icon, title, value, color], n) => {
+      const box = el('div', {className: 'stat'}, el('span', {className: 'icon'}, icon), el('small', null, title), el('strong', null, money(value)));
+      box.style.background = color; box.style.animationDelay = n * 80 + 'ms'; return box;
+    }));
+    v.append(strip);
+    // تتحرك المربعات وحدها، وتتوقف عند لمسها
+    let touched = 0, at = 0;
+    strip.onpointerdown = strip.ontouchstart = () => { touched = Date.now(); };
+    const timer = setInterval(() => {
+      if (!strip.isConnected) return clearInterval(timer);
+      if (Date.now() - touched < 8000 || strip.children.length < 3) return;
+      at = (at + 1) % strip.children.length;
+      strip.children[at].scrollIntoView({behavior: 'smooth', inline: 'start', block: 'nearest'});
+    }, 2500);
+  } else v.append(card('تعمل الآن دون اتصال. البيع متاح.'));
   const low = (await api('items').catch(() => [])).filter(isLow);
   if (low.length) v.append(el('a', {className: 'card alert', href: '#items'}, `أصناف قاربت على النفاد: ${low.length} — ${low.slice(0, 3).map(i => i.name).join('، ')}`));
   const soon = await api('expiring').catch(() => []);
   if (soon.length) v.append(el('a', {className: 'card alert', href: '#expiry'}, `أصناف تنتهي خلال شهر أو انتهت: ${soon.length}`));
-  const groups = [
-    ['المبيعات', [['sale', 'فاتورة مبيعات'], ['invoices', 'الفواتير ومرتجع المبيعات'], ['customers', 'العملاء']]],
-    ['المشتريات', [['purchase', 'فاتورة مشتريات'], ['purchases', 'المشتريات ومرتجعها'], ['suppliers', 'الموردون']]],
-    ['الأصناف والمخازن', [['newitem', 'إضافة صنف'], ['items', 'الأصناف'], ['composite', 'صنف مركّب'], ['warehouses', 'المخازن والتحويل'], ['stocktake', 'الجرد'], ['expiry', 'تواريخ الانتهاء']]],
-    ['الصندوق والمحافظ', [['vouchers', 'السندات'], ['wallets', 'المحافظ'], ['exchange', 'مصارفة وتحويل'], ['cash', 'عدّ الصندوق'], ['currencies', 'العملات']]],
-    ['المحاسبة والتقارير', [['opening', 'الأرصدة الافتتاحية'], ['journal', 'سند قيد'], ['ledger', 'دفتر الأستاذ'], ['trial', 'ميزان المراجعة'], ['income', 'قائمة الدخل والمركز المالي']]],
-    ['الإعدادات', [['shop', 'هوية المحل'], ['users', 'المستخدمون'], ['backup', 'النسخ الاحتياطي'], ['sync', 'المزامنة']]]];
-  for (const [title, list] of groups) {
-    const seen = list.filter(([k]) => role === 'manager' || !screens[k].managerOnly);
-    if (seen.length) v.append(el('h3', null, title), el('div', {className: 'grid'}, seen.map(([k, t]) => el('a', {className: 'tile', href: '#' + k}, t))));
+  for (const [title, color, list] of GROUPS) {
+    const seen = list.filter(([k]) => allowed(screens[k]));
+    if (seen.length) v.append(el('h3', null, title), el('div', {className: 'grid'}, seen.map(([k, t, icon]) => {
+      const tile = el('a', {className: 'tile', href: '#' + k}, el('span', {className: 'icon'}, icon), t);
+      tile.style.borderTopColor = color; return tile;
+    })));
   }
   v.append(button('خروج', () => {
       if (queue().length && !confirm('توجد فواتير لم تُزامن. ستبقى محفوظة على هذا الجهاز حتى تدخل بنفس الاسم. خروج؟')) return;
-      setSession('', '', ''); location.hash = ''; render(); }, true),
+      setSession('', '', ''); setPerms([]); location.hash = ''; render(); }, true),
     native && button(onPhone() ? 'الربط بخادم المحل' : 'عنوان الخادم', () => native.settings(), true));
 });
 
 async function shopHeader() {
   const s = await api('settings').catch(() => ({}));
-  return {name: s.name || '', top: el('div', {className: 'receipt-head'}, s.name && el('h2', null, s.name), s.phone && el('div', null, s.phone), s.address && el('div', null, s.address)),
+  return {name: s.name || '', top: el('div', {className: 'receipt-head'}, s.logo && el('img', {src: s.logo, className: 'logo', alt: ''}), s.name && el('h2', null, s.name), s.phone && el('div', null, s.phone), s.address && el('div', null, s.address)),
     bottom: el('div', {className: 'receipt-head'}, s.footer || '')};
 }
-screen('sale', 'فاتورة بيع', async v => {
+screen('sale', 'فاتورة مبيعات', async v => {
   const items = await api('items');
   const customers = await api('parties?kind=customer');
   const shop = await shopHeader();
   const rates = await currencies();
-  const [m, currency] = select('عملة الدفع', active(rates));
-  const rateNow = () => rates.find(c => c.code === currency.value)?.rate || 0;
-  const cart = [];
-  let ref = uuid(), chosen = null;
-  const pay = await payment('طريقة الدفع');
-  const [w, place] = select('البيع من', await places());
-  w.hidden = place.options.length < 2;
-  const [u, unit] = select('البيع بـ', []);
-  const [b, qty] = input('العدد / الكمية', 'number', 1);
+  const pay = await payment('طريقة الدفع', can('credit'));
   const [c, customer] = select('العميل', [['', 'زبون نقدي'], ...partyOptions(customers)]);
-  const [d, paid] = input('المدفوع (فارغ = كامل المبلغ)', 'number');
-  const [e, discount] = input('الخصم', 'number');
-  const parts = el('div'), list = el('div'), held = el('div'), panel = el('div');
-  const find = picker(items, 'ابحث عن صنف أو امسح الباركود', (it, pack) => {
-    if (pack) return put(it, 1000, true);  // باركود الكرتون يضيفه مباشرة
-    chosen = it; qty.value = 1; showParts(); qty.select();
-  });
-  let fields = [];
-  const current = () => chosen;
-  function showParts() {
-    const it = current(); fields = []; parts.replaceChildren(); panel.hidden = !it;
-    u.hidden = !it || !it.pack_size;
-    if (!it) return;
-    unit.replaceChildren(el('option', {value: ''}, `${it.unit} — ${money(it.price)}`),
-      ...(it.pack_size ? [el('option', {value: '1'}, `كرتون (${it.pack_size}) — ${money(it.pack_price)}`)] : []));
-    parts.append(el('h3', null, it.name), it.kind === 'composite' ? row('يمكن تركيب', (it.available_in?.[place.value] ?? it.available) + ' علبة')
-      : row('المتوفر', `${count(it.stocks?.[place.value] ?? it.qty)} ${it.unit}`));
-    if (it.kind !== 'composite') return;
-    for (const p of it.components) {
-      const [l, i] = input(`${p.name} (${p.unit}) للعلبة`, 'number', p.qty / 1000);
-      i.disabled = !it.allow_edit; fields.push([p, i]); parts.append(l);
-    }
-  }
+  const [m, currency] = select('العملة', active(rates));
+  const [w, place] = select('البيع من', await places());
+  w.hidden = place.options.length < 2; m.hidden = currency.options.length < 2;
+  const [e, discount] = input('الخصم', 'number'), [d, paid] = input('المبلغ المدفوع', 'number');
+  discount.disabled = !can('discount');
+  const list = el('div'), held = el('div'), summary = el('div');
+  const cart = [];
+  let ref = uuid();
+  const rateNow = () => rates.find(x => x.code === currency.value)?.rate || 0;
   const price = l => l.pack ? l.item.pack_price : l.item.price + Math.round(Object.entries(l.custom).reduce((t, [id, q]) => {
     const p = l.item.components.find(x => x.component_id == id); return t + (q - p.qty) * p.extra_price / 1000; }, 0));
   const lineTotal = l => Math.round(price(l) * l.qty / 1000);
   const label = l => `${l.item.name}${l.pack ? ' (كرتون)' : ''} × ${count(l.qty)}`;
   const cartTotal = () => cart.reduce((t, l) => t + lineTotal(l), 0);
-  function showCart() {
-    list.replaceChildren(...cart.map((l, n) => card(row(label(l), money(lineTotal(l))),
-      button('حذف السطر', () => { cart.splice(n, 1); showCart(); }, true))),
-      el('div', {className: 'card tint'}, row('المجموع قبل الخصم', money(cartTotal())),
-        currency.value && row(`بـ${curName(currency.value)}`, money(toFx(cartTotal(), rateNow())))));
+  // المبالغ بعملة الفاتورة
+  function sums() {
+    const gross = currency.value ? toFx(cartTotal(), rateNow()) : cartTotal();
+    const net = Math.max(gross - minor(discount.value), 0);
+    const given = paid.value === '' ? (pay.credit ? 0 : net) : minor(paid.value);
+    return {gross, net, given, rest: net - given};
   }
-  function put(it, amount, pack, custom = {}) {
-    const same = !Object.keys(custom).length && cart.find(l => l.item.id === it.id && l.pack === pack && !Object.keys(l.custom).length);
-    if (same) same.qty += amount; else cart.push({item: it, qty: amount, pack, custom});
+  function refresh() {
+    const t = sums();
+    paid.placeholder = money(pay.credit ? 0 : t.net);
+    summary.replaceChildren(row(`الإجمالي (${curName(currency.value)})`, money(t.gross)), minor(discount.value) > 0 && row('الصافي بعد الخصم', money(t.net)) || '',
+      row('المبلغ المتبقي', money(t.rest)));
+  }
+  function showCart() {
+    list.replaceChildren(...(cart.length ? [el('div', {className: 'line head'}, ...['الصنف', 'السعر', 'العدد', 'الإجمالي', ''].map(x => el('span', null, x)))] : []),
+      ...cart.map((l, n) => {
+        const amount = el('strong', null, money(lineTotal(l))), unitPrice = el('span', null, money(price(l)));
+        const qty = el('input', {type: 'number', step: 'any', min: 0, inputMode: 'decimal', value: l.qty / 1000, ariaLabel: 'العدد'});
+        qty.oninput = () => { l.qty = milli(qty.value); amount.textContent = money(lineTotal(l)); refresh(); };
+        qty.onfocus = () => qty.select();
+        const remove = el('button', {type: 'button', className: 'x', ariaLabel: 'حذف السطر'}, '×');
+        remove.onclick = () => { cart.splice(n, 1); showCart(); };
+        const box = el('div', {className: 'entry'}, el('div', {className: 'line'}, el('span', null, l.item.name), unitPrice, qty, amount, remove));
+        if (l.item.pack_size) {
+          const unit = el('select', {ariaLabel: 'الوحدة'}, el('option', {value: ''}, l.item.unit), el('option', {value: '1'}, `كرتون (${l.item.pack_size})`));
+          unit.value = l.pack ? '1' : ''; unit.onchange = () => { l.pack = !!unit.value; showCart(); };
+          box.append(unit);
+        }
+        if (l.item.kind === 'composite' && l.item.allow_edit) {
+          box.append(el('details', null, el('summary', null, 'تعديل المقادير'), l.item.components.map(p => {
+            const [lb, i] = input(`${p.name} (${p.unit}) للعلبة`, 'number', (l.custom[p.component_id] ?? p.qty) / 1000);
+            i.oninput = () => {
+              if (milli(i.value) === p.qty) delete l.custom[p.component_id]; else l.custom[p.component_id] = milli(i.value);
+              unitPrice.textContent = money(price(l)); amount.textContent = money(lineTotal(l)); refresh();
+            };
+            return lb;
+          })));
+        }
+        return box;
+      }));
+    refresh();
+  }
+  // اختيار الصنف يضيفه مباشرة، وتكراره يزيد العدد
+  function put(it, pack) {
+    const same = cart.find(l => l.item.id === it.id && l.pack === pack && !Object.keys(l.custom).length);
+    if (same) same.qty += 1000; else cart.push({item: it, qty: 1000, pack, custom: {}});
     showCart();
   }
+  const find = picker(items, 'ابحث عن صنف أو امسح الباركود', put);
   // الفواتير المعلّقة تُحفظ على هذا الجهاز فقط، ولا تخصم شيئاً من المخزون
   function showHeld() {
     const saved = load('parked', []);
@@ -306,18 +364,14 @@ screen('sale', 'فاتورة بيع', async v => {
       lines: cart.map(l => ({id: l.item.id, qty: l.qty, pack: l.pack, custom: l.custom}))}]);
     cart.length = 0; showCart(); showHeld();
   }, true);
-  place.onchange = showParts;
-  currency.onchange = () => { paid.value = discount.value = ''; showCart(); };
-  const add = button('إضافة إلى الفاتورة', () => {
-    const it = current(); need(it, 'ابحث عن الصنف أولاً'); need(milli(qty.value) > 0, 'أدخل الكمية');
-    const custom = {};
-    for (const [p, i] of fields) if (milli(i.value) !== p.qty) custom[p.component_id] = milli(i.value);
-    put(it, milli(qty.value), !!unit.value, custom);
-    chosen = null; showParts();
-  }, true);
+  discount.oninput = paid.oninput = pay.method.onchange = refresh;
+  currency.onchange = () => { paid.value = discount.value = ''; refresh(); };
   const save = button('حفظ الفاتورة', async () => {
     need(cart.length, 'أضف صنفاً إلى الفاتورة أولاً');
-    need(!pay.credit || customer.value, 'البيع الآجل يتطلب اختيار العميل');
+    need(cart.every(l => l.qty > 0), 'أدخل عدد كل صنف');
+    const t = sums();
+    need(t.rest >= 0, 'المدفوع أكبر من الصافي');
+    need(t.rest === 0 || customer.value, 'البيع الآجل يتطلب اختيار العميل');
     const sale = {client_ref: ref, customer_id: customer.value ? Number(customer.value) : null, wallet_id: pay.wallet, warehouse_id: Number(place.value),
       paid: paid.value === '' ? (pay.credit ? 0 : null) : minor(paid.value), discount: minor(discount.value), currency: currency.value || null,
       rows: cart.map(l => ({item_id: l.item.id, qty: l.qty, pack: l.pack, components: Object.keys(l.custom).length ? l.custom : null}))};
@@ -330,7 +384,6 @@ screen('sale', 'فاتورة بيع', async v => {
       const total = rate ? toFx(baseTotal, rate) : baseTotal;
       if (rate) sale.rate = rate;
       need(total > 0 && (sale.paid ?? total) <= total, 'راجع الخصم والمدفوع');
-      need((sale.paid ?? total) === total || sale.customer_id, 'البيع الآجل يتطلب اختيار العميل');
       sale.at = new Date().toISOString();
       sale.rows.forEach((r, n) => { r.charged = price(cart[n]); });
       sellOffline(sale, baseTotal);
@@ -340,18 +393,26 @@ screen('sale', 'فاتورة بيع', async v => {
         button('طباعة', printPage), button('فاتورة جديدة', () => render(), true));
     }
   });
-  panel.append(parts, u, b, add); panel.className = 'card';
-  v.append(held, card(w, find), panel, list, card(c, pay.node, m, d, role === 'manager' && e, save, park));
-  showParts(); showCart(); showHeld();
-});
+  v.append(held, card(pay.node, c, m, w), card(find, list), card(summary, can('discount') && e, d, save, park));
+  showCart(); showHeld();
+}, 'sale');
 
+// الإجمالي والخصم والمدفوع والمتبقي بعملة المستند
+function totals(d) {
+  const net = d.currency ? d.fx_total : d.total, given = d.currency ? d.fx_paid : d.paid;
+  const lines = d.lines.reduce((t, l) => t + l.amount, 0);
+  const discount = d.type === 'sale' ? (d.currency ? toFx(lines - d.total, d.rate) : lines - d.total) : 0;
+  const name = d.currency ? ` (${curName(d.currency)})` : '';
+  return [discount > 0 && [row('المجموع' + name, money(net + discount)), row('الخصم', money(discount))], row('الإجمالي' + name, money(net)),
+    row('المبلغ المدفوع', money(given)), ['sale', 'purchase'].includes(d.type) && row('المبلغ المتبقي', money(net - given)),
+    d.currency && row(`المعادل بال${BASE}`, money(d.total))];
+}
 screen('doc', 'تفاصيل الفاتورة', async (v, id) => {
   const d = await api('docs/' + Number(id));
   const shop = await shopHeader();
   await currencies();
   v.append(shop.top, card(d.voided_by && row('الحالة', 'ملغاة'), row('النوع', TYPES[d.type]), row('الرقم', d.id), row('التاريخ', d.created), d.party && row('الطرف', d.party), d.wallet && row('المحفظة', d.wallet), d.warehouse && row('المخزن', d.warehouse), d.memo && row('تنبيه', d.memo),
-    d.currency ? [row(`الإجمالي (${curName(d.currency)})`, money(d.fx_total)), row(`المدفوع (${curName(d.currency)})`, money(d.fx_paid)),
-      row(`المعادل بال${BASE}`, money(d.total))] : [row('الإجمالي', money(d.total)), row('المدفوع', money(d.paid))]));
+    totals(d)));
   if (d.type === 'sale') {
     const amount = d.currency ? `${money(d.fx_total)} ${curName(d.currency)}` : `${money(d.total)} ${BASE}`;
     const rest = d.currency ? d.fx_total - d.fx_paid : d.total - d.paid;
@@ -363,7 +424,7 @@ screen('doc', 'تفاصيل الفاتورة', async (v, id) => {
       cols(button('واتساب', () => share(phone, text, 'whatsapp'), true), button('رسالة نصية', () => share(phone, text, 'sms'), true)),
       button('فاتورة جديدة', () => { location.hash = 'sale'; }, true)));
   }
-  const canReturn = role === 'manager' && !d.voided_by && (d.type === 'sale' || d.type === 'purchase');
+  const canReturn = !d.voided_by && (d.type === 'sale' && can('returns') || d.type === 'purchase' && can('purchases'));
   for (const l of d.lines) {
     const parts = l.details && l.details.startsWith('[') ? JSON.parse(l.details).map(p => `${p.name} ${count(p.qty)}`).join(' · ') : l.details;
     const box = card(row(`${l.name} × ${count(l.qty)}`, money(l.amount)), parts && el('small', null, parts),
@@ -385,7 +446,7 @@ screen('doc', 'تفاصيل الفاتورة', async (v, id) => {
     v.append(box);
   }
   v.append(shop.bottom, button('طباعة', printPage));
-  if (role === 'manager' && d.type === 'sale' && !d.voided_by && !d.lines.some(l => l.ret_qty)) {
+  if (can('void') && d.type === 'sale' && !d.voided_by && !d.lines.some(l => l.ret_qty)) {
     const [a, reason] = input('سبب الإلغاء');
     v.append(el('div', {className: 'card noprint'}, a, button('إلغاء الفاتورة', async () => {
       need(reason.value.trim(), 'اكتب سبب الإلغاء');
@@ -402,8 +463,8 @@ async function docList(v, type) {
     type === 'voucher' ? d.id : link(String(d.id), '#doc/' + d.id), TYPES[d.type] + (d.voided_by ? ' (ملغاة)' : ''), d.party || d.memo || '—', d.currency ? `${money(d.fx_total)} ${curName(d.currency)}` : money(d.total), d.created.slice(0, 10)]))
     : card('لا توجد عمليات بعد.'));
 }
-screen('invoices', 'الفواتير والمرتجعات', v => docList(v, 'sale'));
-screen('purchases', 'المشتريات', v => docList(v, 'purchase'), true);
+screen('invoices', 'الفواتير والمرتجعات', v => docList(v, 'sale'), 'invoices');
+screen('purchases', 'المشتريات', v => docList(v, 'purchase'), 'purchases');
 
 const isLow = i => i.kind === 'stock' && i.min_qty > 0 && i.qty <= i.min_qty;
 screen('items', 'الأصناف', async v => {
@@ -416,10 +477,50 @@ screen('items', 'الأصناف', async v => {
     i.kind === 'composite' ? row('يمكن تركيب', i.available + ' علبة') : row('المتوفر', `${count(i.qty)} ${i.unit}`),
     i.pack_size > 0 && row(`كرتون (${i.pack_size})`, money(i.pack_price)),
     isLow(i) && el('strong', {className: 'warn'}, 'قارب على النفاد'),
-    i.note && el('small', null, i.note), role === 'manager' && link('تعديل الصنف', '#edititem/' + i.id))));
+    i.note && el('small', null, i.note), can('items') && link('تعديل الصنف', '#edititem/' + i.id))));
   find.oninput = show; show();
   v.append(card(a), box);
 });
+
+// تصغير الصورة قبل حفظها
+function smallImage(file) {
+  return new Promise((done, fail) => {
+    const img = new Image(), url = URL.createObjectURL(file);
+    img.onload = () => {
+      const k = Math.min(1, 320 / Math.max(img.width, img.height));
+      const canvas = el('canvas', {width: Math.round(img.width * k), height: Math.round(img.height * k)});
+      canvas.getContext('2d').drawImage(img, 0, 0, canvas.width, canvas.height);
+      URL.revokeObjectURL(url);
+      const png = canvas.toDataURL('image/png');
+      done(png.length < 300000 ? png : canvas.toDataURL('image/jpeg', 0.8));
+    };
+    img.onerror = () => fail(new Error('تعذر قراءة الصورة'));
+    img.src = url;
+  });
+}
+const COLORS = [['#0F5D58', 'أخضر زيتي'], ['#1D4E89', 'أزرق'], ['#7A2E5A', 'عنابي'], ['#5B3E96', 'بنفسجي'], ['#8A4B08', 'بني'], ['#1F2937', 'رمادي داكن'], ['#A3231F', 'أحمر']];
+screen('shop', 'المحل والمظهر', async v => {
+  const s = await api('settings');
+  let logo = s.logo || '';
+  const [a, name] = input('اسم المحل', 'text', s.name), [b, phone] = input('الهاتف', 'tel', s.phone),
+    [c, address] = input('العنوان', 'text', s.address), [d, footer] = input('رسالة أسفل الفاتورة', 'text', s.footer);
+  const preview = el('img', {className: 'logo', src: logo, hidden: !logo, alt: 'الشعار'});
+  const [f, file] = input('شعار المحل (صورة)', 'file'); file.accept = 'image/*';
+  file.onchange = async () => {
+    try { logo = await smallImage(file.files[0]); preview.src = logo; preview.hidden = false; } catch (x) { note(x.message); }
+  };
+  const water = el('input', {type: 'checkbox', checked: !!s.watermark});
+  const [g, color] = select('لون البرنامج', COLORS), [h, font] = select('نوع الخط', [['cairo', 'القاهرة'], ['tajawal', 'تجوال'], ['almarai', 'المراعي'], ['system', 'خط الهاتف']]),
+    [i, size] = select('حجم الخط', [['14', 'صغير'], ['16', 'متوسط'], ['18', 'كبير'], ['20', 'كبير جداً']]);
+  color.value = s.color || '#0F5D58'; font.value = s.font || 'cairo'; size.value = s.size || '16';
+  const body = () => ({name: name.value, phone: phone.value, address: address.value, footer: footer.value, logo,
+    watermark: water.checked ? '1' : '', color: color.value, font: font.value, size: size.value});
+  color.onchange = font.onchange = size.onchange = () => applyTheme(body());
+  v.append(card(el('h3', null, 'بيانات المحل'), a, b, c, d, preview, f, button('حذف الشعار', () => { logo = ''; preview.hidden = true; file.value = ''; }, true),
+    el('label', {className: 'perm'}, el('span', null, 'طباعة الشعار خلفية خفيفة على الفاتورة والتقارير'), water)),
+    card(el('h3', null, 'المظهر'), g, h, i),
+    button('حفظ', async () => { await api('settings', body()); applyTheme(await api('settings')); note('تم الحفظ', true); }));
+}, 'settings');
 
 const UNITS = ['حبة', 'جرام', 'مل', 'كيلو', 'لتر', 'علبة'];
 // حقول الصنف مشتركة بين الإضافة والتعديل
@@ -448,17 +549,7 @@ screen('edititem', 'تعديل صنف', async (v, id) => {
   v.append(card(el('h3', null, it.name), form.nodes, button('حفظ', async () => {
     await api('items/' + it.id, form.values()); location.hash = 'items'; note('تم الحفظ', true);
   })));
-}, true);
-
-screen('shop', 'هوية المحل', async v => {
-  const s = await api('settings');
-  const [a, name] = input('اسم المحل', 'text', s.name), [b, phone] = input('الهاتف', 'tel', s.phone),
-    [c, address] = input('العنوان', 'text', s.address), [d, footer] = input('رسالة أسفل الفاتورة', 'text', s.footer);
-  v.append(card(a, b, c, d, button('حفظ', async () => {
-    await api('settings', {name: name.value, phone: phone.value, address: address.value, footer: footer.value});
-    await api('settings'); note('تم الحفظ', true);
-  })));
-}, true);
+}, 'items');
 
 screen('newitem', 'إضافة صنف', async v => {
   const items = await api('items');
@@ -472,9 +563,16 @@ screen('newitem', 'إضافة صنف', async v => {
       need(name.value.trim(), 'أدخل اسم الصنف');
       need(!expiry.value || milli(qty.value) > 0, 'تاريخ الانتهاء يحتاج كمية؛ أو أدخله في فاتورة المشتريات');
       await api('items', {name: name.value.trim(), unit: unit.value, ...form.values(), qty: milli(qty.value), expiry: expiry.value || null, warehouse_id: Number(place.value)});
-      await render(); note('تم حفظ الصنف', true);
+      const keepUnit = unit.value, keepPlace = place.value, group = form.values().category, done = name.value.trim();
+      await render();
+      const next = $('view');
+      next.querySelector('select').value = keepUnit;
+      next.querySelector('input[list=groups]').value = group;
+      next.querySelectorAll('select')[1].value = keepPlace;
+      next.querySelector('input').focus(); window.scrollTo(0, 0);
+      note(`تم حفظ «${done}». أدخل الصنف التالي.`, true);
     }));
-}, true);
+}, 'items');
 
 screen('composite', 'صنف مركّب', async v => {
   const items = (await api('items')).filter(i => i.kind === 'stock');
@@ -503,7 +601,7 @@ screen('composite', 'صنف مركّب', async v => {
       location.hash = 'items';
     })));
   addRow();
-}, true);
+}, 'items');
 
 screen('purchase', 'فاتورة مشتريات', async v => {
   const items = (await api('items')).filter(i => i.kind === 'stock'), suppliers = await api('parties?kind=supplier');
@@ -541,7 +639,7 @@ screen('purchase', 'فاتورة مشتريات', async v => {
         rows: rows.map(x => ({item_id: x.item.id, qty: milli(x.qty.value) * Number(x.unit.value), value: lineValue(x)}))});
       location.hash = 'doc/' + r.id; note('تم حفظ فاتورة المشتريات', true);
     })));
-}, true);
+}, 'purchases');
 
 screen('warehouses', 'المخازن والتحويل', async v => {
   const list = await api('warehouses'), items = (await api('items')).filter(i => i.kind === 'stock');
@@ -565,7 +663,7 @@ screen('warehouses', 'المخازن والتحويل', async v => {
       await api('transfer', {item_id: chosen.id, source: Number(source.value), target: Number(target.value), qty: milli(qty.value)});
       await render(); note('تم التحويل', true);
     })));
-}, true);
+}, 'items');
 
 screen('wallets', 'المحافظ', async v => {
   const list = await api('wallets'), d = await api('dashboard');
@@ -577,7 +675,7 @@ screen('wallets', 'المحافظ', async v => {
   }), card(a, button('إضافة محفظة', async () => {
     need(name.value.trim(), 'أدخل الاسم'); await api('wallets', {name: name.value.trim()}); await render();
   })));
-}, true);
+}, 'vouchers');
 
 screen('expiry', 'تواريخ الانتهاء', async v => {
   const [a, days] = select('اعرض ما ينتهي خلال', [['30', 'شهر'], ['90', 'ثلاثة أشهر'], ['180', 'ستة أشهر'], ['3650', 'كل التواريخ']]);
@@ -607,27 +705,131 @@ async function partyScreen(v, kind) {
     editing = p.id; name.value = p.name; phone.value = p.phone || ''; limit.value = p.credit_limit ? p.credit_limit / 100 : '';
     save.textContent = 'حفظ التعديل'; name.focus();
   }, true);
-  v.append(card(a, b, customer && c, save), list.map(p => card(
+  const contacts = native && native.pickContact && button('اختيار من جهات الاتصال', () => {
+    window.onContact = (n, num) => { if (!name.value) name.value = n; phone.value = num.replace(/[^\d+]/g, ''); };
+    native.pickContact();
+  }, true);
+  v.append(card(a, b, contacts, customer && c, save), list.map(p => card(
     row(p.name, balances(p)), p.phone && el('small', null, p.phone),
     customer && p.credit_limit > 0 && row('سقف الدين', money(p.credit_limit)),
-    role === 'manager' && [link('كشف الحساب', `#statement/${kind}/${p.id}`), edit(p)])));
+    can('parties', customer ? 'reports' : 'purchases') && [link('كشف الحساب', `#statement/${kind}/${p.id}`), can('parties') && edit(p)])));
 }
 screen('customers', 'العملاء', v => partyScreen(v, 'customer'));
-screen('suppliers', 'الموردون', v => partyScreen(v, 'supplier'), true);
+screen('suppliers', 'الموردون', v => partyScreen(v, 'supplier'), 'purchases', 'vouchers');
 
 function ledgerTable(rows) {
   return rows.length ? table(['التاريخ', 'البيان', 'مدين', 'دائن', 'الرصيد'], rows.map(r => [r.created.slice(0, 10), `${TYPES[r.type]} ${r.id}`,
     r.debit ? money(r.debit) : '', r.credit ? money(r.credit) : '', money(r.balance)])) : card('لا توجد حركات.');
 }
-screen('statement', 'كشف حساب', async (v, kind, id) => {
+screen('statement', 'كشف حساب ومطابقة', async (v, kind, id) => {
+  const party = (await api('parties?kind=' + kind)).find(p => p.id === Number(id));
+  need(party, 'غير موجود');
+  const shop = await shopHeader();
   const [a, currency] = select('العملة', [['base', BASE], ...(await currencies()).map(c => [c.code, c.name])]);
+  const [b, start] = input('من تاريخ', 'date'), [c, end] = input('إلى تاريخ', 'date');
   const box = el('div');
-  const show = async () => box.replaceChildren(ledgerTable(await api(
-    `ledger?account=${kind === 'customer' ? '12' : '21'}&party_id=${Number(id)}&currency=${currency.value}`)));
-  currency.onchange = show;
-  v.append(card(a), box, el('small', null, 'الرصيد = مدين − دائن (السالب يعني أنه مستحق للطرف).'), button('طباعة', printPage));
+  let message = '';
+  const show = async () => {
+    const all = await api(`ledger?account=${kind === 'customer' ? '12' : '21'}&party_id=${Number(id)}&currency=${currency.value}`);
+    const rows = all.filter(r => (!start.value || r.created.slice(0, 10) >= start.value) && (!end.value || r.created.slice(0, 10) <= end.value));
+    const before = all.filter(r => start.value && r.created.slice(0, 10) < start.value).pop();
+    const opening = before ? before.balance : 0, closing = rows.length ? rows[rows.length - 1].balance : opening;
+    const name = currency.value === 'base' ? BASE : curName(currency.value);
+    // المدين − الدائن: موجب يعني المبلغ لنا عنده
+    const owed = closing === 0 ? 'الحساب متطابق، لا رصيد' : `الرصيد ${money(Math.abs(closing))} ${name} ${closing > 0 ? 'لنا عندكم' : 'لكم عندنا'}`;
+    const date = end.value || new Date().toISOString().slice(0, 10);
+    message = `${shop.name}\nمطابقة حساب: ${party.name}\n${owed} حتى تاريخ ${date}\nنرجو المطابقة والرد.`;
+    box.replaceChildren(card(el('h3', null, `كشف حساب: ${party.name}`), row('العملة', name), start.value && row('من', start.value), row('إلى', date),
+      row('رصيد سابق', money(opening))), ledgerTable(rows), card(el('strong', null, owed),
+      el('div', {className: 'sign'}, el('span', null, 'توقيع المحل: ........'), el('span', null, `توقيع ${kind === 'customer' ? 'العميل' : 'المورد'}: ........`))));
+  };
+  currency.onchange = start.onchange = end.onchange = show;
+  const phone = () => { const p = (party.phone || '').replace(/\D/g, '').replace(/^00/, ''); return /^7\d{8}$/.test(p) ? '967' + p : p; };
+  v.append(el('div', {className: 'noprint'}, card(a, cols(b, c))), shop.top, box, shop.bottom, button('طباعة', printPage),
+    button('إرسال المطابقة واتساب', () => share(phone(), message, 'whatsapp'), true), button('رسالة نصية', () => share(phone(), message, 'sms'), true));
   await show();
-}, true);
+}, 'parties', 'reports', 'purchases');
+
+const REPORTS = [['profit', 'الأرباح حسب الصنف'], ['sale', 'المبيعات'], ['sale_return', 'مرتجع المبيعات'], ['purchase', 'المشتريات'],
+  ['purchase_return', 'مرتجع المشتريات'], ['vouchers', 'السندات والمصروفات'], ['all', 'كل الحركات'], ['stock', 'المخزون الحالي'], ['debts', 'الديون']];
+screen('reports', 'التقارير', async v => {
+  const shop = await shopHeader();
+  await currencies();
+  const today = new Date().toISOString().slice(0, 10);
+  const [a, kind] = select('التقرير', REPORTS), [b, start] = input('من تاريخ', 'date', today.slice(0, 8) + '01'), [c, end] = input('إلى تاريخ', 'date', today);
+  const box = el('div');
+  const amount = d => d.currency ? `${money(d.fx_total)} ${curName(d.currency)}` : money(d.total);
+  const show = async () => {
+    const r = await api(`report?start=${start.value || '2000-01-01'}&end=${end.value || today}`);
+    const title = el('h3', null, REPORTS.find(x => x[0] === kind.value)[1]);
+    const dated = !['stock', 'debts'].includes(kind.value);
+    const head = card(title, dated ? row(`من ${start.value}`, `إلى ${end.value}`) : row('حتى الآن', today));
+    let body;
+    const sum = (list, key) => list.reduce((t, x) => t + x[key], 0);
+    if (kind.value === 'profit') {
+      body = [table(['الصنف', 'العدد', 'المبيعات', 'التكلفة', 'الربح'], [...r.items.map(i => [i.name, count(i.qty), money(i.sales), money(i.cost), money(i.profit)]),
+        ['المجموع', '', money(sum(r.items, 'sales')), money(sum(r.items, 'cost')), money(sum(r.items, 'profit'))]]),
+        card(row('الإيرادات', money(r.revenue)), row('التكاليف والمصروفات', money(r.expenses)), row('صافي الربح', money(r.net_profit)))];
+    } else if (kind.value === 'stock') {
+      body = [table(['الصنف', 'الكمية', 'القيمة'], [...r.stock.map(i => [i.name, `${count(i.qty)} ${i.unit}`, money(i.value)]), ['المجموع', '', money(sum(r.stock, 'value'))]])];
+    } else if (kind.value === 'debts') {
+      body = [table(['الاسم', 'النوع', 'المبلغ'], r.debts.map(x => [x.name, x.kind === 'customer' ? 'عليه' : 'له', money(x.amount)])),
+        card(row('لنا عند العملاء', money(sum(r.debts.filter(x => x.kind === 'customer'), 'amount'))),
+          row('علينا للموردين', money(sum(r.debts.filter(x => x.kind === 'supplier'), 'amount'))))];
+    } else {
+      const types = kind.value === 'vouchers' ? ['receipt', 'payment', 'expense', 'drawing', 'exchange'] : [kind.value];
+      const docs = r.docs.filter(d => kind.value === 'all' || types.includes(d.type));
+      const live = docs.filter(d => !d.voided_by && d.type !== 'void');
+      body = [table(['رقم', 'النوع', 'الطرف / البيان', 'المبلغ', 'التاريخ'], docs.map(d => [d.id, TYPES[d.type] + (d.voided_by ? ' (ملغاة)' : ''),
+        d.party || d.memo || d.wallet || '—', amount(d), d.created.slice(0, 10)])),
+        card(row('العدد', live.length), kind.value !== 'all' && row(`المجموع بال${BASE}`, money(sum(live, 'total'))))];
+    }
+    box.replaceChildren(head, ...body);
+  };
+  kind.onchange = start.onchange = end.onchange = () => show().catch(x => note(x.message));
+  v.append(el('div', {className: 'noprint'}, card(a, cols(b, c))), shop.top, box, shop.bottom, button('طباعة', printPage));
+  await show();
+}, 'reports');
+
+function barcodeImage(code, qr) {
+  if (qr) {
+    const q = qrcode(0, 'M'); q.addData(unescape(encodeURIComponent(code)), 'Byte'); q.make();
+    return el('img', {src: q.createDataURL(4, 2), className: 'qr', alt: code});
+  }
+  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  JsBarcode(svg, code, {format: 'CODE128', height: 40, width: 1.6, margin: 2, fontSize: 12});
+  return svg;
+}
+screen('labels', 'طباعة باركود و QR', async v => {
+  const items = await api('items');
+  const [a, kind] = select('النوع', [['bar', 'باركود'], ['qr', 'رمز QR']]);
+  const chosen = new Map(), list = el('div'), sheet = el('div', {className: 'labels'});
+  const draw = () => {
+    list.replaceChildren(...[...chosen.values()].map(x => {
+      const [l, n] = input(`${x.item.name} — عدد الملصقات`, 'number', x.copies);
+      n.oninput = () => { x.copies = Math.min(200, Math.max(0, Math.round(Number(n.value) || 0))); paint(); };
+      return l;
+    }));
+    paint();
+  };
+  function paint() {
+    sheet.replaceChildren(...[...chosen.values()].flatMap(x => Array.from({length: x.copies}, () =>
+      el('div', {className: 'label'}, el('small', null, x.item.name), barcodeImage(x.item.barcode, kind.value === 'qr'), el('strong', null, money(x.item.price))))));
+  }
+  async function add(it) {
+    if (!it.barcode) {  // يولّد رقماً داخلياً ويحفظه للصنف
+      need(can('items'), 'هذا الصنف دون باركود');
+      const code = '29' + String(it.id).padStart(8, '0');
+      try { await api(`items/${it.id}/barcode`, {barcode: code}); it.barcode = code; } catch (x) { return note(x.message); }
+    }
+    if (!/^[\x20-\x7E]+$/.test(it.barcode) && kind.value !== 'qr') return note('هذا الباركود لا يُطبع إلا كرمز QR');
+    chosen.set(it.id, {item: it, copies: (chosen.get(it.id)?.copies || 0) + 1});
+    draw();
+  }
+  kind.onchange = paint;
+  v.append(el('div', {className: 'noprint'}, card(a, picker(items, 'اختر الأصناف', it => add(it).catch(x => note(x.message))), list)), sheet,
+    button('طباعة', () => { need(sheet.children.length, 'اختر صنفاً أولاً'); printPage(); }));
+});
 
 screen('ledger', 'دفتر الأستاذ', async v => {
   const accounts = await api('reports/trial-balance');
@@ -635,12 +837,12 @@ screen('ledger', 'دفتر الأستاذ', async v => {
   const box = el('div');
   const show = async () => box.replaceChildren(ledgerTable(await api('ledger?account=' + pick.value)));
   pick.onchange = show; v.append(card(a), box); await show();
-}, true);
+}, 'reports', 'accounting');
 
 screen('vouchers', 'السندات', async v => {
-  const customers = await api('parties?kind=customer'), suppliers = role === 'manager' ? await api('parties?kind=supplier') : [];
+  const customers = await api('parties?kind=customer'), suppliers = can('vouchers') ? await api('parties?kind=supplier') : [];
   const [m, currency] = select('العملة', active(await currencies()));
-  const [a, type] = select('نوع السند', role === 'manager' ? [['receipt', 'قبض من عميل'], ['payment', 'صرف لمورد'], ['expense', 'مصروف'], ['drawing', 'مسحوبات المالك']] : [['receipt', 'قبض من عميل']]);
+  const [a, type] = select('نوع السند', can('vouchers') ? [['receipt', 'قبض من عميل'], ['payment', 'صرف لمورد'], ['expense', 'مصروف'], ['drawing', 'مسحوبات المالك']] : [['receipt', 'قبض من عميل']]);
   const [b, who] = select('الطرف', []), [c, amount] = input('المبلغ', 'number'), [d, memo] = input('البيان');
   const [x, box] = select('الصندوق أو المحفظة', await boxes());
   const show = () => {
@@ -653,8 +855,8 @@ screen('vouchers', 'السندات', async v => {
     await api('vouchers', {wallet_id: Number(box.value) || null, currency: currency.value || null, type: type.value, amount: minor(amount.value), party_id: b.hidden ? null : Number(who.value), memo: memo.value || null});
     await render(); note('تم حفظ السند', true);
   })));
-  if (role === 'manager') await docList(v, 'voucher');
-});
+  if (can('vouchers')) await docList(v, 'voucher');
+}, 'receipts', 'vouchers');
 
 screen('opening', 'الأرصدة الافتتاحية', async v => {
   const items = (await api('items')).filter(i => i.kind === 'stock'), customers = await api('parties?kind=customer'), suppliers = await api('parties?kind=supplier');
@@ -675,7 +877,7 @@ screen('opening', 'الأرصدة الافتتاحية', async v => {
         items: stock.filter(s => milli(s.qty.value) > 0).map(s => ({item_id: s.id, qty: milli(s.qty.value), value: minor(s.value.value)}))});
       location.hash = 'home';
     }));
-}, true);
+}, 'accounting');
 
 screen('stocktake', 'الجرد', async (v, at = '1') => {
   const items = (await api('items')).filter(i => i.kind === 'stock');
@@ -687,7 +889,7 @@ screen('stocktake', 'الجرد', async (v, at = '1') => {
     need(counts.length, 'أدخل كمية واحدة على الأقل');
     await api('stocktake', {counts, warehouse_id: Number(at)}); await render(); note('تم اعتماد الجرد', true);
   }));
-}, true);
+}, 'items');
 
 screen('cash', 'عدّ الصندوق', async v => {
   const rates = await currencies(), d = await api('dashboard');
@@ -703,7 +905,7 @@ screen('cash', 'عدّ الصندوق', async v => {
     if (!confirm('الفرق يُسجَّل عجزاً أو إيراداً. متابعة؟')) return;
     await api('cash-count', {wallet_id: Number(box.value) || null, counted: minor(counted.value), currency: currency.value || null}); await render(); note('تم التسجيل', true);
   })));
-}, true);
+}, 'vouchers');
 
 screen('currencies', 'العملات وأسعار الصرف', async v => {
   const list = await currencies();
@@ -712,7 +914,7 @@ screen('currencies', 'العملات وأسعار الصرف', async v => {
       return card(a, button('حفظ', async () => {
         await api('currencies', {code: c.code, name: c.name, rate: minor(rate.value)}); await currencies(); note(`تم حفظ سعر ${c.name}`, true);
       })); }));
-}, true);
+}, 'settings');
 
 screen('exchange', 'مصارفة العملات', async v => {
   const options = active(await currencies()), d = await api('dashboard');
@@ -728,7 +930,7 @@ screen('exchange', 'مصارفة العملات', async v => {
         received: minor(received.value), memo: memo.value || null});
       await render(); note('تمت المصارفة', true);
     })));
-}, true);
+}, 'vouchers');
 
 screen('journal', 'سند قيد يدوي', async v => {
   const accounts = (await api('reports/trial-balance')).filter(a => !['12', '13', '21'].includes(a.code));
@@ -740,7 +942,7 @@ screen('journal', 'سند قيد يدوي', async v => {
     await api('journal', {memo: memo.value.trim(), rows: [{account: debit.value, debit: minor(amount.value)}, {account: credit.value, credit: minor(amount.value)}]});
     await render(); note('تم حفظ القيد', true);
   })));
-}, true);
+}, 'accounting');
 
 function periodReport(v, draw) {
   const [a, start] = input('من تاريخ', 'date'), [b, end] = input('إلى تاريخ', 'date');
@@ -759,22 +961,39 @@ screen('trial', 'ميزان المراجعة', v => periodReport(v, async q => {
   const sum = k => rows.reduce((s, r) => s + r[k], 0);
   return [table(['الحساب', 'مدين', 'دائن'], [...rows.map(r => [r.name, r.debit ? money(r.debit) : '', r.credit ? money(r.credit) : '']),
     ['المجموع', money(sum('debit')), money(sum('credit'))]])];
-}), true);
+}), 'reports', 'accounting');
 screen('income', 'قائمة الدخل والمركز المالي', v => periodReport(v, async q => {
   const s = await api('reports/statements?' + q);
   return [card(el('h3', null, 'قائمة الدخل للفترة'), row('الإيرادات', money(s.revenue)), row('التكاليف والمصروفات', money(s.expenses)), row('صافي الربح', money(s.net_profit))),
     card(el('h3', null, 'المركز المالي حتى نهاية الفترة'), row('الأصول', money(s.assets)), row('الخصوم', money(s.liabilities)), row('حقوق الملكية', money(s.equity)))];
-}), true);
+}), 'reports');
 
-screen('users', 'المستخدمون', async v => {
-  const users = await api('users');
-  const [a, name] = input('اسم المستخدم'), [b, pin] = input('الرمز السري', 'password'), [c, r] = select('الدور', [['cashier', 'كاشير'], ['manager', 'مدير']]);
-  v.append(table(['الاسم', 'الدور'], users.map(u => [u.name, u.role === 'manager' ? 'مدير' : 'كاشير'])),
-    card(a, b, c, button('إضافة', async () => {
-      need(name.value.trim() && pin.value.length >= (r.value === 'manager' ? 6 : 4), 'الرمز: 4 خانات للكاشير و6 للمدير');
-      await api('users', {name: name.value.trim(), pin: pin.value, role: r.value}); await render();
-    })));
-}, true);
+screen('users', 'المستخدمون والصلاحيات', async (v, id) => {
+  const users = await api('users'), names = await api('perms');
+  const editing = users.find(u => u.id === Number(id));
+  const [a, name] = input('اسم المستخدم', 'text', editing?.name || ''), [b, pin] = input(editing ? 'رمز جديد (فارغ = دون تغيير)' : 'الرمز السري', 'password'),
+    [c, r] = select('الدور', [['cashier', 'مستخدم بصلاحيات محددة'], ['manager', 'مدير (كل الصلاحيات)']]);
+  name.disabled = !!editing; r.value = editing?.role || 'cashier';
+  const have = new Set(editing ? editing.perms : names.cashier);
+  const checks = Object.entries(names.all).map(([key, text]) => {
+    const box = el('input', {type: 'checkbox', checked: have.has(key)});
+    return {key, box, node: el('label', {className: 'perm'}, el('span', null, text), box)};
+  });
+  const table_ = card(el('h3', null, 'الصلاحيات'), checks.map(x => x.node));
+  r.onchange = () => { table_.hidden = r.value === 'manager'; }; r.onchange();
+  v.append(card(users.map(u => el('a', {className: 'row plain', href: '#users/' + u.id}, el('span', null, u.name),
+      el('strong', null, u.role === 'manager' ? 'مدير' : `${u.perms.length} صلاحية`)))),
+    card(el('h3', null, editing ? `تعديل ${editing.name}` : 'مستخدم جديد'), a, b, c), table_,
+    button(editing ? 'حفظ التعديل' : 'إضافة المستخدم', async () => {
+      const picked = checks.filter(x => x.box.checked).map(x => x.key);
+      if (editing) await api('users/' + editing.id, {role: r.value, perms: picked, pin: pin.value});
+      else {
+        need(name.value.trim() && pin.value.length >= (r.value === 'manager' ? 6 : 4), 'الرمز: 4 خانات للمستخدم و6 للمدير');
+        await api('users', {name: name.value.trim(), pin: pin.value, role: r.value, perms: picked});
+      }
+      location.hash = 'users'; await render(); note('تم الحفظ', true);
+    }), editing && button('مستخدم جديد', () => { location.hash = 'users'; }, true));
+}, 'manager');
 
 screen('backup', 'النسخ الاحتياطي', v => {
   if (onPhone()) return v.append(card('بياناتك محفوظة في هذا الهاتف فقط. احفظ نسخة كل يوم خارجه (Google Drive مثلاً)، ولا تشاركها.',
@@ -787,7 +1006,7 @@ screen('backup', 'النسخ الاحتياطي', v => {
     el('a', {href: url, download: `shop-backup-${new Date().toISOString().slice(0, 10)}.db`}).click();
     URL.revokeObjectURL(url); note('تم تنزيل النسخة', true);
   })));
-}, true);
+}, 'manager');
 
 screen('sync', 'المزامنة', async v => {
   v.append(card(row('بانتظار الإرسال من هذا الجهاز', queue().length),
@@ -818,12 +1037,13 @@ async function render() {
   $('title').textContent = s ? s.title : 'تسجيل الدخول';
   $('back').hidden = !s || s === screens.home;
   if (!s) return loginScreen(view).catch(x => note(x.message));
-  if (s.managerOnly && role !== 'manager') return note('تحتاج صلاحية المدير');
+  if (!allowed(s)) return note('لا تملك صلاحية هذه الشاشة');
   try { await s.fn(view, ...args); } catch (x) { if (mine === turn) note(x.message); }
 }
 window.onhashchange = render;
 window.addEventListener('online', () => flush().then(prefetch));
 setInterval(flush, 30000);
 if (!native && 'serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js');
-render().then(flush).then(() => { if (token) return prefetch(); });
+applyTheme();
+render().then(flush).then(() => { if (token) return prefetch().then(() => applyTheme()); });
 showPending();

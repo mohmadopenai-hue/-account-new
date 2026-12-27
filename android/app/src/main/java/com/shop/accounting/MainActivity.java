@@ -5,6 +5,9 @@ import android.app.AlertDialog;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.database.Cursor;
+import android.provider.ContactsContract;
+import android.webkit.ValueCallback;
 import android.net.Uri;
 import android.os.Bundle;
 import android.print.PrintAttributes;
@@ -51,6 +54,9 @@ public class MainActivity extends Activity {
     private static final String LOCAL = "http://127.0.0.1:" + PORT;
     private static final int SAVE_BACKUP = 1;
     private static final int OPEN_BACKUP = 2;
+    private static final int PICK_CONTACT = 3;
+    private static final int PICK_IMAGE = 4;
+    private ValueCallback<Uri[]> imageCallback;
 
     private WebView web;
     private Uri server;
@@ -169,7 +175,18 @@ public class MainActivity extends Activity {
         settings.setDomStorageEnabled(true);
         settings.setAllowFileAccess(false);
         settings.setAllowContentAccess(false);
-        web.setWebChromeClient(new WebChromeClient()); // لرسائل التأكيد confirm
+        web.setWebChromeClient(new WebChromeClient() { // رسائل التأكيد واختيار صورة الشعار
+            @Override
+            public boolean onShowFileChooser(WebView view, ValueCallback<Uri[]> callback, FileChooserParams params) {
+                if (imageCallback != null) {
+                    imageCallback.onReceiveValue(null);
+                }
+                imageCallback = callback;
+                startActivityForResult(new Intent(Intent.ACTION_GET_CONTENT).addCategory(Intent.CATEGORY_OPENABLE).setType("image/*"),
+                        PICK_IMAGE);
+                return true;
+            }
+        });
         web.setWebViewClient(new ShopClient());
         web.addJavascriptInterface(new Bridge(), "AndroidShop");
         setContentView(web);
@@ -204,6 +221,10 @@ public class MainActivity extends Activity {
                 case "/static/style.css":
                     return asset("style.css", "text/css");
                 default:
+                    String path = uri.getPath();
+                    if (path.startsWith("/static/vendor/") && !path.contains("..")) {
+                        return asset(path.substring("/static/".length()), path.endsWith(".js") ? "text/javascript" : "font/woff2");
+                    }
                     return null;
             }
         }
@@ -233,6 +254,19 @@ public class MainActivity extends Activity {
                         : new Intent(Intent.ACTION_VIEW, Uri.parse("https://wa.me/" + Uri.encode(phone) + "?text=" + Uri.encode(text)));
                 try {
                     startActivity(intent);
+                } catch (android.content.ActivityNotFoundException missing) {
+                    toast(getString(R.string.no_app));
+                }
+            });
+        }
+
+        /** يختار المستخدم جهة اتصال واحدة، فلا يحتاج التطبيق إذن قراءة جهات الاتصال. */
+        @JavascriptInterface
+        public void pickContact() {
+            runOnUiThread(() -> {
+                try {
+                    startActivityForResult(new Intent(Intent.ACTION_PICK,
+                            ContactsContract.CommonDataKinds.Phone.CONTENT_URI), PICK_CONTACT);
                 } catch (android.content.ActivityNotFoundException missing) {
                     toast(getString(R.string.no_app));
                 }
@@ -299,6 +333,20 @@ public class MainActivity extends Activity {
             return;
         }
         super.onActivityResult(request, result, data);
+        if (request == PICK_IMAGE) {
+            if (imageCallback != null) {
+                imageCallback.onReceiveValue(result == RESULT_OK && data != null && data.getData() != null
+                        ? new Uri[]{data.getData()} : null);
+                imageCallback = null;
+            }
+            return;
+        }
+        if (request == PICK_CONTACT) {
+            if (result == RESULT_OK && data != null && data.getData() != null) {
+                sendContact(data.getData());
+            }
+            return;
+        }
         if (result != RESULT_OK || data == null || data.getData() == null) {
             return;
         }
@@ -330,6 +378,16 @@ public class MainActivity extends Activity {
             toast(getString(R.string.file_failed));
         } finally {
             temp.delete();
+        }
+    }
+
+    private void sendContact(Uri contact) {
+        String[] columns = {ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME, ContactsContract.CommonDataKinds.Phone.NUMBER};
+        try (Cursor cursor = getContentResolver().query(contact, columns, null, null, null)) {
+            if (cursor != null && cursor.moveToFirst()) {
+                web.evaluateJavascript("window.onContact && window.onContact(" + JSONObject.quote(String.valueOf(cursor.getString(0)))
+                        + "," + JSONObject.quote(String.valueOf(cursor.getString(1))) + ")", null);
+            }
         }
     }
 

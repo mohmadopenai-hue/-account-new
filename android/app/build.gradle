@@ -56,6 +56,7 @@ android {
 
 dependencies {
     implementation 'com.journeyapps:zxing-android-embedded:4.3.0'  // مسح الباركود بالكاميرا
+    implementation 'androidx.core:core:1.13.1'  // تحتاجها شاشة الكاميرا
 }
 
 // بايثون داخل التطبيق: نفس كود الخادم الموجود في مجلد app
