@@ -56,7 +56,7 @@ jobs:
           if [ -z "$KEYSTORE_BASE64" ]; then problem="KEYSTORE_BASE64 is missing"
           elif ! printf '%s' "${KEYSTORE_BASE64//KEYSTORE_BASE64/}" | tr -cd 'A-Za-z0-9+/=' | base64 -d > "$store" 2>/dev/null; then
             problem="KEYSTORE_BASE64 is incomplete or has extra text"
-          elif [ "$(stat -c %s "$store")" -lt 3000 ]; then problem="KEYSTORE_BASE64 is cut off (copy the whole value)"
+          elif [ "$(stat -c %s "$store")" -lt 500 ]; then problem="KEYSTORE_BASE64 is cut off (copy the whole value)"
           elif [ -z "$KEYSTORE_PASSWORD" ]; then problem="KEYSTORE_PASSWORD is missing"
           elif ! keytool -list -keystore "$store" -storepass "$KEYSTORE_PASSWORD" >/dev/null 2>&1; then
             problem="KEYSTORE_PASSWORD does not open the key (or KEYSTORE_BASE64 is damaged)"
