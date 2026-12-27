@@ -106,4 +106,4 @@ jobs:
         run: |
           cp "$(find apk -name '*.apk' | head -1)" accounting.apk
           gh release create "build-$GITHUB_RUN_NUMBER" accounting.apk --target "$GITHUB_SHA" \
-            --title "المحاسب - نسخة $GITHUB_RUN_NUMBER" --notes "نسخة تجريبية. خذ نسخة احتياطية قبل حذف التطبيق." --latest
+            --title "روعة - نسخة $GITHUB_RUN_NUMBER" --notes "نسخة تجريبية. خذ نسخة احتياطية قبل حذف التطبيق." --latest

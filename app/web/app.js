@@ -205,11 +205,12 @@ const screens = {};
 const screen = (name, title, fn, ...need) => { screens[name] = {title, fn, need}; };
 const allowed = s => !s.need.length || can(...s.need);
 
+const appLogo = () => el('img', {src: '/static/logo.jpg', className: 'app-logo', alt: 'روعة — البرنامج المحاسبي المتكامل'});
 async function setupScreen(v) {
   const [a, name] = input('اسم المدير'), [b, pin] = input('الرمز السري (6 خانات أو أكثر)', 'password'), [c, again] = input('أعد كتابة الرمز', 'password');
   const demo = el('input', {type: 'checkbox'});
   const [d, email] = input('بريدك الإلكتروني (لاسترجاع الرمز)', 'email');
-  v.append(card('أول تشغيل: أنشئ حساب المدير.', a, b, c, d,
+  v.append(appLogo(), card('أول تشغيل: أنشئ حساب المدير.', a, b, c, d,
     el('label', null, demo, ' إضافة بيانات تجريبية (للتجربة فقط)'),
     button('إنشاء الحساب', async () => {
       need(pin.value === again.value, 'الرمزان غير متطابقين');
@@ -226,7 +227,7 @@ async function loginScreen(v) {
     setSession(r.token, r.role, name.value); setPerms(r.perms); location.hash = 'home'; render(); flush().then(prefetch).then(() => applyTheme());
   });
   pin.onkeydown = e => { if (e.key === 'Enter') go.click(); };
-  v.append(card(a, b, go, button('نسيت الرمز السري؟', () => recoverScreen(v, name.value), true)), native && button(onPhone() ? 'الربط بخادم المحل' : 'عنوان الخادم', () => native.settings(), true));
+  v.append(appLogo(), card(a, b, go, button('نسيت الرمز السري؟', () => recoverScreen(v, name.value), true)), native && button(onPhone() ? 'الربط بخادم المحل' : 'عنوان الخادم', () => native.settings(), true));
 }
 
 function recoverScreen(v, known) {
@@ -1102,7 +1103,7 @@ screen('sync', 'المزامنة', async v => {
 function closeDrawer() { $('drawer').hidden = $('shade').hidden = true; }
 function openDrawer() {
   const item = (href, icon, text) => el('a', {href, onclick: closeDrawer}, el('span', null, icon), text);
-  $('drawer').replaceChildren(el('strong', null, load('settings', {}).name || 'البرنامج المحاسبي'), el('small', null, me), item('#home', '🏠', 'الرئيسية'),
+  $('drawer').replaceChildren(el('strong', null, load('settings', {}).name || 'روعة'), el('small', null, me), item('#home', '🏠', 'الرئيسية'),
     ...GROUPS.flatMap(([title, , list]) => {
       const seen = list.filter(([k]) => allowed(screens[k]));
       return seen.length ? [el('h3', null, title), ...seen.map(([k, t, icon]) => item('#' + k, icon, t))] : [];

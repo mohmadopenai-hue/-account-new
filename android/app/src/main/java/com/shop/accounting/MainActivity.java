@@ -78,7 +78,19 @@ public class MainActivity extends Activity {
         wait.setText(R.string.starting);
         wait.setTextSize(20);
         wait.setGravity(android.view.Gravity.CENTER);
-        setContentView(wait);
+        android.widget.ImageView logo = new android.widget.ImageView(this);
+        logo.setImageResource(R.drawable.logo);
+        logo.setAdjustViewBounds(true);
+        logo.setContentDescription(getString(R.string.app_name));
+        android.widget.LinearLayout opening = new android.widget.LinearLayout(this);
+        opening.setOrientation(android.widget.LinearLayout.VERTICAL);
+        opening.setGravity(android.view.Gravity.CENTER);
+        opening.setBackgroundColor(android.graphics.Color.WHITE);
+        opening.addView(logo, new android.widget.LinearLayout.LayoutParams(
+                android.view.ViewGroup.LayoutParams.MATCH_PARENT, 0, 1));
+        opening.addView(wait);
+        opening.setPadding(48, 48, 48, 96);
+        setContentView(opening);
         new Thread(() -> {
             try {
                 device().callAttr("start", new File(getFilesDir(), "shop.db").getAbsolutePath(), PORT);
@@ -218,6 +230,8 @@ public class MainActivity extends Activity {
                     return asset("index.html", "text/html");
                 case "/static/app.js":
                     return asset("app.js", "text/javascript");
+                case "/static/logo.jpg":
+                    return asset("logo.jpg", "image/jpeg");
                 case "/static/style.css":
                     return asset("style.css", "text/css");
                 default:
