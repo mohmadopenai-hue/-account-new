@@ -2,7 +2,8 @@
 const $ = id => document.getElementById(id);
 const load = (k, d) => { try { return JSON.parse(localStorage.getItem('shop.' + k)) ?? d; } catch { return d; } };
 const keep = (k, v) => localStorage.setItem('shop.' + k, JSON.stringify(v));
-let token = load('token', ''), role = load('role', ''), me = load('me', ''), perms = load('perms', []);
+// دون «تذكرني» يبقى الدخول حتى إغلاق التطبيق فقط
+let token = sessionStorage.getItem('shop.token') || load('token', ''), role = load('role', ''), me = load('me', ''), perms = load('perms', []);
 const can = (...names) => role === 'manager' || names.some(n => perms.includes(n));
 const CACHED = ['items', 'parties?kind=customer', 'settings', 'currencies', 'wallets', 'warehouses'];  // ما يلزم للبيع دون اتصال
 const native = window.AndroidShop;  // موجود داخل تطبيق الأندرويد فقط
@@ -47,7 +48,11 @@ function applyTheme(s = load('settings', {})) {
 }
 
 const offlineError = () => Object.assign(new Error('لا يوجد اتصال بالخادم. هذه العملية تحتاج اتصالاً.'), {offline: true});
-function setSession(t, r, name) { token = t; role = r; me = name; keep('token', t); keep('role', r); keep('me', name); }
+function setSession(t, r, name, stay = false) {
+  token = t; role = r; me = name; keep('role', r); keep('me', name);
+  keep('token', stay ? t : '');
+  sessionStorage.setItem('shop.token', stay ? '' : t);
+}
 async function api(path, body, wait = 8000) {
   let res;
   try {
@@ -222,12 +227,36 @@ async function setupScreen(v) {
 async function loginScreen(v) {
   if (onPhone() && (await api('setup')).needed) return setupScreen(v);
   const [a, name] = input('اسم المستخدم'), [b, pin] = input('الرمز السري', 'password');
+  name.value = load('remembered', '');
+  const stay = el('input', {type: 'checkbox', checked: !!name.value});
+  const finger = !!native?.canFingerprint?.(), saved = finger && native.hasFingerprint();
+  const enable = el('input', {type: 'checkbox'});
+  const enter = (r, who) => {
+    setSession(r.token, r.role, who, stay.checked); setPerms(r.perms); location.hash = 'home'; render(); flush().then(prefetch).then(() => applyTheme());
+  };
   const go = button('دخول', async () => {
-    const r = await api('login', {name: name.value, pin: pin.value});
-    setSession(r.token, r.role, name.value); setPerms(r.perms); location.hash = 'home'; render(); flush().then(prefetch).then(() => applyTheme());
+    const who = name.value.trim();
+    const r = await api('login', {name: who, pin: pin.value, remember: stay.checked});
+    keep('remembered', stay.checked ? who : '');
+    if (enable.checked) {
+      token = r.token;
+      native.saveFingerprint((await api('device-token', {})).token);
+    }
+    enter(r, who);
   });
   pin.onkeydown = e => { if (e.key === 'Enter') go.click(); };
-  v.append(appLogo(), card(a, b, go, button('نسيت الرمز السري؟', () => recoverScreen(v, name.value), true)), native && button(onPhone() ? 'الربط بخادم المحل' : 'عنوان الخادم', () => native.settings(), true));
+  const touch = saved && button('☝ الدخول بالبصمة', () => native.fingerprintLogin(), true);
+  window.onFingerprint = async code => {
+    try {
+      const r = await api('login/device', {token: code});
+      enter(r, r.name);
+    } catch (x) {
+      if (x.status === 401) { native.forgetFingerprint(); await render(); }
+      note(x.message);
+    }
+  };
+  v.append(appLogo(), card(a, b, el('label', {className: 'perm'}, el('span', null, 'تذكرني'), stay),
+    finger && !saved ? el('label', {className: 'perm'}, el('span', null, 'تفعيل الدخول بالبصمة لهذا المستخدم'), enable) : false, go, touch, button('نسيت الرمز السري؟', () => recoverScreen(v, name.value), true)), native && button(onPhone() ? 'الربط بخادم المحل' : 'عنوان الخادم', () => native.settings(), true));
 }
 
 function recoverScreen(v, known) {
@@ -294,6 +323,7 @@ screen('home', 'الرئيسية', async v => {
       tile.style.borderTopColor = color; return tile;
     })));
   }
+  if (native?.hasFingerprint?.()) v.append(button('إيقاف الدخول بالبصمة', async () => { native.forgetFingerprint(); await render(); note('أُوقف الدخول بالبصمة', true); }, true));
   v.append(button('خروج', () => {
       if (queue().length && !confirm('توجد فواتير لم تُزامن. ستبقى محفوظة على هذا الجهاز حتى تدخل بنفس الاسم. خروج؟')) return;
       setSession('', '', ''); setPerms([]); location.hash = ''; render(); }, true),
@@ -439,7 +469,7 @@ screen('doc', 'تفاصيل الفاتورة', async (v, id) => {
   const d = await api('docs/' + Number(id));
   const shop = await shopHeader();
   await currencies();
-  v.append(shop.top, card(d.voided_by && row('الحالة', 'ملغاة'), row('النوع', TYPES[d.type]), row('الرقم', d.id), row('التاريخ', d.created), d.party && row('الطرف', d.party), d.wallet && row('المحفظة', d.wallet), d.warehouse && row('المخزن', d.warehouse), d.memo && row('تنبيه', d.memo),
+  v.append(shop.top, card(d.voided_by && row('الحالة', 'ملغاة'), row('النوع', TYPES[d.type]), row('الرقم', d.id), row('التاريخ', d.created), d.party && row('الطرف', d.party), d.wallet && row('المحفظة', d.wallet), d.user && row('البائع / المستخدم', d.user), d.warehouse && row('المخزن', d.warehouse), d.memo && row('تنبيه', d.memo),
     totals(d), d.note && row('ملاحظة', d.note)));
   if (d.type === 'sale') {
     const amount = d.currency ? `${money(d.fx_total)} ${curName(d.currency)}` : `${money(d.total)} ${BASE}`;
@@ -487,8 +517,8 @@ screen('doc', 'تفاصيل الفاتورة', async (v, id) => {
 async function docList(v, type) {
   const docs = await api('docs?type=' + type);
   await currencies();
-  v.append(docs.length ? table(['رقم', 'النوع', 'الطرف', 'المبلغ', 'التاريخ'], docs.map(d => [
-    type === 'voucher' ? d.id : link(String(d.id), '#doc/' + d.id), TYPES[d.type] + (d.voided_by ? ' (ملغاة)' : ''), d.party || d.memo || '—', d.currency ? `${money(d.fx_total)} ${curName(d.currency)}` : money(d.total), d.created.slice(0, 10)]))
+  v.append(docs.length ? table(['رقم', 'النوع', 'الطرف', 'المبلغ', 'التاريخ', 'المستخدم'], docs.map(d => [
+    type === 'voucher' ? d.id : link(String(d.id), '#doc/' + d.id), TYPES[d.type] + (d.voided_by ? ' (ملغاة)' : ''), d.party || d.memo || '—', d.currency ? `${money(d.fx_total)} ${curName(d.currency)}` : money(d.total), d.created.slice(0, 10), d.user]))
     : card('لا توجد عمليات بعد.'));
 }
 screen('invoices', 'الفواتير والمرتجعات', v => docList(v, 'sale'), 'invoices');
@@ -835,8 +865,8 @@ screen('reports', 'التقارير', async v => {
       const types = kind.value === 'vouchers' ? ['receipt', 'payment', 'expense', 'drawing', 'exchange'] : [kind.value];
       const docs = r.docs.filter(d => kind.value === 'all' || types.includes(d.type));
       const live = docs.filter(d => !d.voided_by && d.type !== 'void');
-      body = [table(['رقم', 'النوع', 'الطرف / البيان', 'المبلغ', 'التاريخ'], docs.map(d => [d.id, TYPES[d.type] + (d.voided_by ? ' (ملغاة)' : ''),
-        d.party || d.memo || d.wallet || '—', amount(d), d.created.slice(0, 10)])),
+      body = [table(['رقم', 'النوع', 'الطرف / البيان', 'المبلغ', 'التاريخ', 'المستخدم'], docs.map(d => [d.id, TYPES[d.type] + (d.voided_by ? ' (ملغاة)' : ''),
+        d.party || d.memo || d.wallet || '—', amount(d), d.created.slice(0, 10), d.user])),
         card(row('العدد', live.length), kind.value !== 'all' && row(`المجموع بال${BASE}`, money(sum(live, 'total'))))];
     }
     box.replaceChildren(head, ...body);

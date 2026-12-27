@@ -68,6 +68,11 @@ def create_user(con, name, pin, role):
 class Login(BaseModel):
     name: str
     pin: str = Field(max_length=64)
+    remember: bool = False
+
+
+class DeviceLogin(BaseModel):
+    token: str = Field(min_length=20, max_length=100)
 
 
 class NewUser(Login):
@@ -382,6 +387,37 @@ def create_app(path=None):
     def home():
         return FileResponse(Path(__file__).parent / 'web' / 'index.html')
 
+    def digest(token):
+        return hashlib.sha256(token.encode()).hexdigest()
+
+    def open_session(con, user_id, hours):
+        token = secrets.token_urlsafe(32)
+        con.execute('INSERT INTO sessions VALUES(?,?,?)', (digest(token), user_id, time.time() + hours * 3600))
+        return token
+
+    def forget(con, user_id):
+        """تغيير الرمز يُخرج المستخدم من كل الأجهزة ويلغي دخوله بالبصمة."""
+        for table in ('sessions', 'remembered'):
+            con.execute(f'DELETE FROM {table} WHERE user_id=?', (user_id,))
+
+    @app.post('/api/device-token')
+    def device_token(con=Depends(get_db), user=Depends(current)):
+        token = secrets.token_urlsafe(32)
+        with db.transaction(con):
+            con.execute('DELETE FROM remembered WHERE expires<?', (time.time(),))
+            con.execute('INSERT INTO remembered VALUES(?,?,?)', (digest(token), user['id'], time.time() + 180 * 86400))
+        return {'token': token}
+
+    @app.post('/api/login/device')
+    def device_login(body: DeviceLogin, con=Depends(get_db)):
+        with db.transaction(con):
+            user = con.execute('SELECT u.* FROM remembered r JOIN users u ON u.id=r.user_id WHERE r.token_hash=? AND r.expires>?',
+                               (digest(body.token), time.time())).fetchone()
+            if not user:
+                raise HTTPException(401, 'انتهى دخول البصمة؛ ادخل بالرمز السري')
+            token = open_session(con, user['id'], 12)
+        return {'token': token, 'name': user['name'], 'role': user['role'], 'perms': sorted(perms_of(user))}
+
     @app.post('/api/login')
     def login(body: Login, con=Depends(get_db)):
         with db.transaction(con):
@@ -393,9 +429,7 @@ def create_app(path=None):
                 lock = time.time() + 900 if fails >= 5 else 0
                 con.execute('UPDATE users SET fails=?, locked_until=? WHERE id=?', (0 if lock else fails, lock, user['id']))
             if ok:
-                token = secrets.token_urlsafe(32)
-                con.execute('INSERT INTO sessions VALUES(?,?,?)',
-                            (hashlib.sha256(token.encode()).hexdigest(), user['id'], time.time() + 12 * 3600))
+                token = open_session(con, user['id'], 30 * 24 if body.remember else 12)
         if not ok:  # خارج المعاملة حتى تُحفظ المحاولة الخاطئة
             raise HTTPException(401, 'بيانات غير صحيحة أو الحساب مقفل مؤقتاً')
         return {'token': token, 'role': user['role'], 'perms': sorted(perms_of(user))}
@@ -423,7 +457,7 @@ def create_app(path=None):
                 salt = secrets.token_bytes(16)
                 con.execute('UPDATE users SET salt=?, pin_hash=?, fails=0, locked_until=0 WHERE id=?',
                             (salt, hash_pin(body.pin, salt), user_id))
-                con.execute('DELETE FROM sessions WHERE user_id=?', (user_id,))
+                forget(con, user_id)
         return {'id': user_id}
 
     # ---------- البريد: النسخ الاحتياطي واسترجاع الدخول ----------
@@ -493,7 +527,7 @@ def create_app(path=None):
         with db.transaction(con):
             con.execute('UPDATE users SET salt=?, pin_hash=?, fails=0, locked_until=0 WHERE id=?',
                         (salt, hash_pin(body.pin, salt), user['id']))
-            con.execute('DELETE FROM sessions WHERE user_id=?', (user['id'],))
+            forget(con, user['id'])
         del codes[user['id']]
         return {'ok': True}
 
@@ -692,12 +726,12 @@ def create_app(path=None):
         types = ('receipt', 'payment', 'expense', 'drawing', 'exchange') if type == 'voucher' else (type,)
         marks = ','.join('?' * len(types))
         return [dict(r) for r in con.execute(
-            f'SELECT d.id,d.type,d.total,d.paid,d.currency,d.fx_total,d.fx_paid,d.memo,d.created,d.voided_by,p.name AS party FROM docs d '
-            f'LEFT JOIN parties p ON p.id=d.party_id WHERE d.type IN ({marks}) ORDER BY d.id DESC LIMIT 100', types)]
+            f'SELECT d.id,d.type,d.total,d.paid,d.currency,d.fx_total,d.fx_paid,d.memo,d.created,d.voided_by,p.name AS party,u.name AS user FROM docs d '
+            f'LEFT JOIN users u ON u.id=d.user_id LEFT JOIN parties p ON p.id=d.party_id WHERE d.type IN ({marks}) ORDER BY d.id DESC LIMIT 100', types)]
 
     @app.get('/api/docs/{doc_id}')
     def get_doc(doc_id: int, con=Depends(get_db), user=Depends(current)):
-        doc = con.execute('SELECT d.id,d.type,d.rate,d.party_id,p.name AS party,p.phone,d.wallet_id,w.name AS wallet,h.name AS warehouse,d.total,d.paid,d.currency,d.fx_total,d.fx_paid,d.created,d.memo,d.note,d.voided_by FROM docs d '
+        doc = con.execute('SELECT d.id,d.type,d.rate,d.party_id,p.name AS party,p.phone,d.wallet_id,w.name AS wallet,h.name AS warehouse,d.total,d.paid,d.currency,d.fx_total,d.fx_paid,d.created,d.memo,d.note,d.voided_by,u.name AS user FROM docs d LEFT JOIN users u ON u.id=d.user_id '
                           'LEFT JOIN parties p ON p.id=d.party_id LEFT JOIN wallets w ON w.id=d.wallet_id '
                           'LEFT JOIN warehouses h ON h.id=d.warehouse_id WHERE d.id=?', (doc_id,)).fetchone()
         have = perms_of(user)

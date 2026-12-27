@@ -7,6 +7,8 @@ SCHEMA = """
 CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL, salt BLOB NOT NULL, pin_hash BLOB NOT NULL,
   role TEXT NOT NULL CHECK(role IN ('manager','cashier')), fails INTEGER NOT NULL DEFAULT 0, locked_until REAL NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS sessions(token_hash TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id), expires REAL NOT NULL);
+-- دخول البصمة: رمز طويل الأمد محفوظ في هاتف المستخدم
+CREATE TABLE IF NOT EXISTS remembered(token_hash TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id), expires REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS accounts(code TEXT PRIMARY KEY, name TEXT NOT NULL,
   kind TEXT NOT NULL CHECK(kind IN ('asset','liability','equity','revenue','expense')));
 CREATE TABLE IF NOT EXISTS parties(id INTEGER PRIMARY KEY, kind TEXT NOT NULL CHECK(kind IN ('customer','supplier')), name TEXT NOT NULL, phone TEXT);
@@ -107,6 +109,7 @@ def snapshot(source_path, target):
     try:
         source.backup(copy)
         copy.execute('DELETE FROM sessions')
+        copy.execute('DELETE FROM remembered')
         copy.commit()
         copy.execute('PRAGMA journal_mode=DELETE')
     finally:

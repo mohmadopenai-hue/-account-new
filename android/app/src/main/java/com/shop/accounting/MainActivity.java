@@ -6,6 +6,10 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.database.Cursor;
+import android.hardware.biometrics.BiometricPrompt;
+import android.hardware.fingerprint.FingerprintManager;
+import android.os.Build;
+import android.os.CancellationSignal;
 import android.provider.ContactsContract;
 import android.webkit.ValueCallback;
 import android.net.Uri;
@@ -108,6 +112,11 @@ public class MainActivity extends Activity {
             }
         }
         return Python.getInstance().getModule("app.device");
+    }
+
+    // لكل خادم رمزه، فلا يُرسل رمز خادم إلى آخر
+    private String fingerprintKey() {
+        return "fingerprint " + server;
     }
 
     private boolean isLocalMode() {
@@ -251,6 +260,53 @@ public class MainActivity extends Activity {
     }
 
     private class Bridge {
+        /** هل في الهاتف حساس بصمة وبصمة مسجلة؟ (أندرويد 9 فما فوق) */
+        @JavascriptInterface
+        @SuppressWarnings("deprecation")
+        public boolean canFingerprint() {
+            if (Build.VERSION.SDK_INT < 28) {
+                return false;
+            }
+            FingerprintManager reader = (FingerprintManager) getSystemService(Context.FINGERPRINT_SERVICE);
+            return reader != null && reader.isHardwareDetected() && reader.hasEnrolledFingerprints();
+        }
+
+        @JavascriptInterface
+        public boolean hasFingerprint() {
+            return canFingerprint() && preferences().getString(fingerprintKey(), null) != null;
+        }
+
+        @JavascriptInterface
+        public void saveFingerprint(String token) {
+            preferences().edit().putString(fingerprintKey(), token).apply();
+        }
+
+        @JavascriptInterface
+        public void forgetFingerprint() {
+            preferences().edit().remove(fingerprintKey()).apply();
+        }
+
+        /** لا يُسلَّم الرمز المحفوظ للشاشة إلا بعد نجاح البصمة. */
+        @JavascriptInterface
+        public void fingerprintLogin() {
+            runOnUiThread(() -> {
+                String token = preferences().getString(fingerprintKey(), null);
+                if (Build.VERSION.SDK_INT < 28 || token == null) {
+                    return;
+                }
+                new BiometricPrompt.Builder(MainActivity.this)
+                        .setTitle(getString(R.string.fingerprint_title))
+                        .setNegativeButton(getString(R.string.use_pin), getMainExecutor(), (dialog, which) -> { })
+                        .build()
+                        .authenticate(new CancellationSignal(), getMainExecutor(), new BiometricPrompt.AuthenticationCallback() {
+                            @Override
+                            public void onAuthenticationSucceeded(BiometricPrompt.AuthenticationResult result) {
+                                web.evaluateJavascript("window.onFingerprint && window.onFingerprint(" + JSONObject.quote(token) + ")", null);
+                            }
+                        });
+            });
+        }
+
         @JavascriptInterface
         public void scan() {
             runOnUiThread(() -> new IntentIntegrator(MainActivity.this)
@@ -386,7 +442,8 @@ public class MainActivity extends Activity {
                     return;
                 }
                 toast(getString(R.string.restored));
-                web.evaluateJavascript("localStorage.clear(); location.replace('/')", null);
+                preferences().edit().remove(fingerprintKey()).apply();
+                web.evaluateJavascript("localStorage.clear(); sessionStorage.clear(); location.replace('/')", null);
             }
         } catch (IOException | RuntimeException failed) {
             toast(getString(R.string.file_failed));

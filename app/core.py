@@ -762,8 +762,8 @@ def report(con, start, end):
     """تقرير الفترة (شاملاً اليومين)."""
     period = (start, end)
     docs = [dict(r) for r in con.execute(
-        'SELECT d.id,d.type,d.total,d.paid,d.memo,d.created,d.voided_by,d.currency,d.fx_total,p.name AS party,w.name AS wallet '
-        'FROM docs d LEFT JOIN parties p ON p.id=d.party_id LEFT JOIN wallets w ON w.id=d.wallet_id '
+        'SELECT d.id,d.type,d.total,d.paid,d.memo,d.created,d.voided_by,d.currency,d.fx_total,p.name AS party,w.name AS wallet,u.name AS user '
+        'FROM docs d LEFT JOIN users u ON u.id=d.user_id LEFT JOIN parties p ON p.id=d.party_id LEFT JOIN wallets w ON w.id=d.wallet_id '
         'WHERE date(d.created) BETWEEN ? AND ? ORDER BY d.id', period)]
     items = {}
     for r in con.execute(

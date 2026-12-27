@@ -106,6 +106,9 @@ def restore(source_path):
         finally:
             target.close()
         db.init(_path)  # يضيف أعمدة الإصدارات الأحدث
+        con = db.connect(_path)
+        con.execute('DELETE FROM remembered')
+        con.close()
         return ''
     finally:
         source.close()

@@ -87,3 +87,18 @@ def test_email_backup_and_recovery(shop, monkeypatch):
     assert shop.client.post('/api/recover/finish', json={'name': 'boss', 'code': wrong, 'pin': '999999'}).status_code == 400
     assert shop.client.post('/api/recover/finish', json={'name': 'boss', 'code': code, 'pin': '999999'}).status_code == 200
     assert shop.client.post('/api/login', json={'name': 'boss', 'pin': '999999'}).status_code == 200
+
+
+def test_remember_and_fingerprint_token(shop):
+    client = shop.client
+    login = client.post('/api/login', json={'name': 'cash', 'pin': '1111', 'remember': True}).json()
+    headers = {'Authorization': 'Bearer ' + login['token']}
+    code = client.post('/api/device-token', json={}, headers=headers).json()['token']
+    again = client.post('/api/login/device', json={'token': code}).json()
+    assert again['name'] == 'cash' and again['role'] == 'cashier'
+    assert client.get('/api/me', headers={'Authorization': 'Bearer ' + again['token']}).status_code == 200
+    cashier = next(u for u in get(shop, 'users') if u['name'] == 'cash')
+    shop.post(f"users/{cashier['id']}", {'role': 'cashier', 'pin': '2222'})
+    assert client.post('/api/login/device', json={'token': code}).status_code == 401
+    sale = shop.post('sales', {'rows': [{'item_id': shop.perfume, 'qty': 1000}]})['id']
+    assert get(shop, f'docs/{sale}')['user'] == 'boss' and get(shop, 'docs?type=sale')[0]['user'] == 'boss'
