@@ -46,18 +46,25 @@ jobs:
       - name: Build APK
         working-directory: android
         run: |
-          # نتجاهل المسافات ورموز الاتجاه التي قد تدخل مع اللصق من الهاتف، ثم نتحقق من المفتاح
+          # نتجاهل ما قد يدخل مع اللصق من الهاتف: المسافات ورموز الاتجاه واسم السر نفسه. لا تُطبع أي قيمة
           signed=
-          if [ -n "$KEYSTORE_BASE64" ]; then
-            if printf '%s' "$KEYSTORE_BASE64" | tr -cd 'A-Za-z0-9+/=' | base64 -d > "$RUNNER_TEMP/release.jks" 2>/dev/null &&
-               keytool -list -keystore "$RUNNER_TEMP/release.jks" -storepass "$KEYSTORE_PASSWORD" -alias "$KEY_ALIAS" >/dev/null 2>&1; then
-              signed=1
-            else
-              echo "::warning::Signing secrets are invalid (check KEYSTORE_BASE64, KEYSTORE_PASSWORD, KEY_ALIAS): building a test APK."
-            fi
-          else
-            echo "::warning::No signing key: building a test APK that cannot update an earlier one."
+          KEYSTORE_PASSWORD=$(printf '%s' "${KEYSTORE_PASSWORD//KEYSTORE_PASSWORD/}" | tr -cd 'A-Za-z0-9_-')
+          KEY_ALIAS=$(printf '%s' "${KEY_ALIAS//KEY_ALIAS/}" | tr -cd 'A-Za-z0-9_-')
+          export KEYSTORE_PASSWORD KEY_ALIAS
+          store="$RUNNER_TEMP/release.jks"
+          problem=
+          if [ -z "$KEYSTORE_BASE64" ]; then problem="KEYSTORE_BASE64 is missing"
+          elif ! printf '%s' "${KEYSTORE_BASE64//KEYSTORE_BASE64/}" | tr -cd 'A-Za-z0-9+/=' | base64 -d > "$store" 2>/dev/null; then
+            problem="KEYSTORE_BASE64 is incomplete or has extra text"
+          elif [ "$(stat -c %s "$store")" -lt 3000 ]; then problem="KEYSTORE_BASE64 is cut off (copy the whole value)"
+          elif [ -z "$KEYSTORE_PASSWORD" ]; then problem="KEYSTORE_PASSWORD is missing"
+          elif ! keytool -list -keystore "$store" -storepass "$KEYSTORE_PASSWORD" >/dev/null 2>&1; then
+            problem="KEYSTORE_PASSWORD does not open the key (or KEYSTORE_BASE64 is damaged)"
+          elif ! keytool -list -keystore "$store" -storepass "$KEYSTORE_PASSWORD" -alias "$KEY_ALIAS" >/dev/null 2>&1; then
+            problem="KEY_ALIAS is wrong"
+          else signed=1
           fi
+          [ -n "$signed" ] || echo "::warning::Signing failed: $problem. Building a test APK."
           if [ -n "$signed" ]; then
             KEYSTORE_FILE="$RUNNER_TEMP/release.jks" gradle --no-daemon assembleRelease
           else
