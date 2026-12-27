@@ -69,6 +69,7 @@ chaquopy {
             install 'pydantic==1.10.22'
             install 'starlette==0.41.3'
             install 'uvicorn==0.34.0'
+            install 'certifi'
         }
     }
     sourceSets {

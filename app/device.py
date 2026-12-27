@@ -5,8 +5,9 @@ import time
 
 import uvicorn
 from fastapi.responses import JSONResponse
+from pydantic import Field
 
-from . import core, db
+from . import core, db, mail
 from .api import Login, create_app, create_user
 from .setup import demo
 
@@ -16,6 +17,7 @@ _path = None
 
 class Setup(Login):
     demo: bool = False
+    email: str = Field('', max_length=120)
 
 
 def build(path, port):
@@ -49,6 +51,7 @@ def build(path, port):
                 name = body.name.strip()
                 core.need(name and len(body.pin) >= 6, 'الاسم مطلوب، ورمز المدير 6 خانات على الأقل')
                 user = create_user(con, name, body.pin, 'manager')
+                con.execute('UPDATE users SET email=? WHERE id=?', (mail.clean_address(body.email) or None, user))
                 if body.demo:
                     demo(con, user)
         finally:
@@ -78,15 +81,7 @@ def start(path, port):
 
 
 def backup(target):
-    source, copy = sqlite3.connect(_path, timeout=10), sqlite3.connect(target)
-    try:
-        source.backup(copy)
-        copy.execute('DELETE FROM sessions')
-        copy.commit()
-        copy.execute('PRAGMA journal_mode=DELETE')
-    finally:
-        source.close()
-        copy.close()
+    db.snapshot(_path, target)
 
 
 def restore(source_path):
