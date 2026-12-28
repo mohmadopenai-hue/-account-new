@@ -60,6 +60,11 @@ public class MainActivity extends Activity {
     private static final int OPEN_BACKUP = 2;
     private static final int PICK_CONTACT = 3;
     private static final int PICK_IMAGE = 4;
+    private static final int SAVE_FILE = 5;
+    private static final int ASK_BLUETOOTH = 6;
+    // قناة الطابعات الحرارية (Serial Port Profile)
+    private static final java.util.UUID PRINTER = java.util.UUID.fromString("00001101-0000-1000-8000-00805F9B34FB");
+    private byte[] pendingFile;
     private ValueCallback<Uri[]> imageCallback;
 
     private WebView web;
@@ -199,11 +204,13 @@ public class MainActivity extends Activity {
         web.setWebChromeClient(new WebChromeClient() { // رسائل التأكيد واختيار صورة الشعار
             @Override
             public boolean onShowFileChooser(WebView view, ValueCallback<Uri[]> callback, FileChooserParams params) {
+                String[] accept = params.getAcceptTypes();
+                String type = accept.length > 0 && accept[0].startsWith("image/") ? "image/*" : "*/*";
                 if (imageCallback != null) {
                     imageCallback.onReceiveValue(null);
                 }
                 imageCallback = callback;
-                startActivityForResult(new Intent(Intent.ACTION_GET_CONTENT).addCategory(Intent.CATEGORY_OPENABLE).setType("image/*"),
+                startActivityForResult(new Intent(Intent.ACTION_GET_CONTENT).addCategory(Intent.CATEGORY_OPENABLE).setType(type),
                         PICK_IMAGE);
                 return true;
             }
@@ -239,6 +246,8 @@ public class MainActivity extends Activity {
                     return asset("index.html", "text/html");
                 case "/static/app.js":
                     return asset("app.js", "text/javascript");
+                case "/static/export.js":
+                    return asset("export.js", "text/javascript");
                 case "/static/logo.jpg":
                     return asset("logo.jpg", "image/jpeg");
                 case "/static/style.css":
@@ -376,8 +385,89 @@ public class MainActivity extends Activity {
             runOnUiThread(() -> {
                 PrintManager manager = (PrintManager) getSystemService(Context.PRINT_SERVICE);
                 String job = getString(R.string.app_name);
-                manager.print(job, web.createPrintDocumentAdapter(job), new PrintAttributes.Builder().build());
+                manager.print(job, web.createPrintDocumentAdapter(job),
+                        new PrintAttributes.Builder().setMediaSize(PrintAttributes.MediaSize.ISO_A4).build());
             });
+        }
+
+        /** يحفظ ملفاً (مثل قالب إكسل) حيث يختار المستخدم. */
+        @JavascriptInterface
+        public void saveFile(String data, String name, String mime) {
+            runOnUiThread(() -> {
+                pendingFile = android.util.Base64.decode(data, android.util.Base64.DEFAULT);
+                startActivityForResult(new Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
+                        .setType(mime).putExtra(Intent.EXTRA_TITLE, name), SAVE_FILE);
+            });
+        }
+
+        /** يرسل صورة أو PDF؛ مع رقم الهاتف يفتح واتساب على محادثته، والمستخدم هو من يضغط إرسال. */
+        @JavascriptInterface
+        public void shareFile(String data, String name, String mime, String phone) {
+            runOnUiThread(() -> {
+                try {
+                    File folder = new File(getCacheDir(), "share");
+                    folder.mkdirs();
+                    File target = new File(folder, new File(name).getName());
+                    try (OutputStream out = new java.io.FileOutputStream(target)) {
+                        out.write(android.util.Base64.decode(data, android.util.Base64.DEFAULT));
+                    }
+                    Uri uri = androidx.core.content.FileProvider.getUriForFile(MainActivity.this, getPackageName() + ".files", target);
+                    send(uri, mime, phone);
+                } catch (IOException | RuntimeException failed) {
+                    toast(getString(R.string.file_failed));
+                }
+            });
+        }
+
+        /** الأجهزة المقترنة بالبلوتوث: {"devices":[...]} أو {"error":"..."} */
+        @JavascriptInterface
+        @SuppressWarnings("MissingPermission")
+        public String btDevices() {
+            try {
+                if (Build.VERSION.SDK_INT >= 31 && checkSelfPermission("android.permission.BLUETOOTH_CONNECT")
+                        != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                    runOnUiThread(() -> requestPermissions(new String[]{"android.permission.BLUETOOTH_CONNECT"}, ASK_BLUETOOTH));
+                    return new JSONObject().put("error", getString(R.string.allow_bluetooth)).toString();
+                }
+                android.bluetooth.BluetoothAdapter adapter = android.bluetooth.BluetoothAdapter.getDefaultAdapter();
+                if (adapter == null || !adapter.isEnabled()) {
+                    return new JSONObject().put("error", getString(R.string.bluetooth_off)).toString();
+                }
+                org.json.JSONArray found = new org.json.JSONArray();
+                for (android.bluetooth.BluetoothDevice device : adapter.getBondedDevices()) {
+                    found.put(new JSONObject().put("name", String.valueOf(device.getName())).put("address", device.getAddress()));
+                }
+                return new JSONObject().put("devices", found).toString();
+            } catch (org.json.JSONException | SecurityException failed) {
+                return "{\"error\":\"Bluetooth\"}";
+            }
+        }
+
+        @JavascriptInterface
+        @SuppressWarnings("MissingPermission")
+        public void btPrint(String address, String data) {
+            new Thread(() -> {
+                String error = "";
+                try (android.bluetooth.BluetoothSocket socket = android.bluetooth.BluetoothAdapter.getDefaultAdapter()
+                        .getRemoteDevice(address).createRfcommSocketToServiceRecord(PRINTER)) {
+                    socket.connect();
+                    OutputStream out = socket.getOutputStream();
+                    byte[] bytes = android.util.Base64.decode(data, android.util.Base64.DEFAULT);
+                    // على دفعات صغيرة حتى لا تمتلئ ذاكرة الطابعة
+                    for (int at = 0; at < bytes.length; at += 512) {
+                        out.write(bytes, at, Math.min(512, bytes.length - at));
+                        out.flush();
+                        Thread.sleep(20);
+                    }
+                    Thread.sleep(800);
+                } catch (IOException | RuntimeException failed) {
+                    error = getString(R.string.printer_failed);
+                } catch (InterruptedException stopped) {
+                    Thread.currentThread().interrupt();
+                }
+                String result = JSONObject.quote(error);
+                runOnUiThread(() -> web.evaluateJavascript("window.onPrinted && window.onPrinted(" + result + ")", null));
+            }).start();
         }
 
         @JavascriptInterface
@@ -409,6 +499,18 @@ public class MainActivity extends Activity {
                         ? new Uri[]{data.getData()} : null);
                 imageCallback = null;
             }
+            return;
+        }
+        if (request == SAVE_FILE) {
+            if (result == RESULT_OK && data != null && data.getData() != null && pendingFile != null) {
+                try (OutputStream out = getContentResolver().openOutputStream(data.getData(), "w")) {
+                    out.write(pendingFile);
+                    toast(getString(R.string.file_saved));
+                } catch (IOException | RuntimeException failed) {
+                    toast(getString(R.string.file_failed));
+                }
+            }
+            pendingFile = null;
             return;
         }
         if (request == PICK_CONTACT) {
@@ -450,6 +552,23 @@ public class MainActivity extends Activity {
         } finally {
             temp.delete();
         }
+    }
+
+    private void send(Uri uri, String mime, String phone) {
+        Intent intent = new Intent(Intent.ACTION_SEND).setType(mime).putExtra(Intent.EXTRA_STREAM, uri)
+                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        intent.setClipData(android.content.ClipData.newRawUri("", uri));
+        if (!phone.isEmpty()) {
+            for (String whatsapp : new String[]{"com.whatsapp", "com.whatsapp.w4b"}) {
+                try {
+                    startActivity(new Intent(intent).setPackage(whatsapp).putExtra("jid", phone + "@s.whatsapp.net"));
+                    return;
+                } catch (android.content.ActivityNotFoundException missing) {
+                    // نجرب التطبيق التالي ثم قائمة المشاركة
+                }
+            }
+        }
+        startActivity(Intent.createChooser(intent, null));
     }
 
     private void sendContact(Uri contact) {

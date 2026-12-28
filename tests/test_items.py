@@ -102,3 +102,67 @@ def test_remember_and_fingerprint_token(shop):
     assert client.post('/api/login/device', json={'token': code}).status_code == 401
     sale = shop.post('sales', {'rows': [{'item_id': shop.perfume, 'qty': 1000}]})['id']
     assert get(shop, f'docs/{sale}')['user'] == 'boss' and get(shop, 'docs?type=sale')[0]['user'] == 'boss'
+
+
+def test_user_boxes_and_stopping(shop):
+    boxes = get(shop, 'boxes')
+    mine = next(b for b in boxes if b['user'] == 'cash')
+    main = get(shop, 'dashboard')['cash']
+    shop.post('sales', {'rows': [{'item_id': shop.perfume, 'qty': 1000}]}, who=shop.cashier)
+    box = next(b for b in get(shop, 'boxes') if b['id'] == mine['id'])
+    assert box['amounts'] == [{'currency': None, 'amount': 80_000}] and get(shop, 'dashboard')['cash'] == main
+    assert shop.client.get('/api/dashboard', headers=shop.cashier).json()['my_box'] == 80_000
+    shop.post('cash-count', {'wallet_id': mine['id'], 'counted': 79_000})
+    shop.post('exchange', {'source_wallet': mine['id'], 'amount': 79_000, 'received': 79_000})
+    assert get(shop, 'dashboard')['cash'] == main + 79_000
+    user = next(u for u in get(shop, 'users') if u['name'] == 'cash')
+    shop.post(f"users/{user['id']}", {'role': 'cashier', 'active': False})
+    assert shop.client.get('/api/me', headers=shop.cashier).status_code == 401
+    assert shop.client.post('/api/login', json={'name': 'cash', 'pin': '1111'}).status_code == 401
+    shop.post(f"users/{user['id']}", {'role': 'cashier', 'active': True})
+    assert shop.client.post('/api/login', json={'name': 'cash', 'pin': '1111'}).status_code == 200
+    capital = get(shop, 'reports/capital')
+    assert capital['net'] == capital['assets'] - capital['suppliers']
+    check(shop)
+
+
+def test_extra_barcodes(shop):
+    new = add(shop, 'أحمر شفاه', barcode='111', qty=10_000,
+              extra=[{'code': '222', 'label': 'وردي'}, {'code': '333', 'label': 'أحمر'}])
+    assert [e['code'] for e in item(shop, new)['extra']] == ['222', '333']
+    shop.post('items', {'name': 'غيره', 'unit': 'حبة', 'price': 1, 'barcode': '222'}, status=400)
+    shop.post(f'items/{new}', {'price': 1000, 'barcode': '111'})
+    assert len(item(shop, new)['extra']) == 2
+    sale = shop.post('sales', {'rows': [{'item_id': new, 'qty': 1000, 'variant': 'وردي'}]})['id']
+    assert get(shop, f'docs/{sale}')['lines'][0]['details'] == 'وردي'
+    shop.post(f'items/{new}', {'price': 1000, 'barcode': '111', 'extra': []})
+    assert item(shop, new)['extra'] == []
+
+
+def test_excel_import(shop):
+    import base64
+    import io
+
+    from openpyxl import Workbook, load_workbook
+    template = base64.b64decode(get(shop, 'import/template')['data'])
+    assert load_workbook(io.BytesIO(template)).active['A1'].value == 'اسم الصنف'
+    book = Workbook()
+    for row in (['اسم الصنف', 'سعر البيع', 'سعر الشراء', 'الكمية', 'الوحدة', 'الباركود'],
+                ['كحل', 500, 300, 4, 'درزن', '901,902'], ['زيت', 1, None, None, None, None], ['بلا سعر', None, None, None, None, None]):
+        book.active.append(row)
+    out = io.BytesIO()
+    book.save(out)
+    result = shop.post('import/items', {'data': base64.b64encode(out.getvalue()).decode()})
+    assert result['added'] == 1 and [s['line'] for s in result['skipped']] == [3, 4]
+    kohl = next(i for i in get(shop, 'items') if i['name'] == 'كحل')
+    assert kohl['unit'] == 'درزن' and kohl['qty'] == 4000 and kohl['extra'][0]['code'] == '902'
+    text = 'اسم الصنف,سعر البيع\nمسكرة,700\n'.encode('utf-8-sig')
+    assert shop.post('import/items', {'data': base64.b64encode(text).decode()})['added'] == 1
+    check(shop)
+
+
+def test_backup_schedule():
+    day = 86400 * 20000  # منتصف ليل UTC
+    config = {'hour': 20, 'times': 2}  # 8 مساءً و8 صباحاً بتوقيت اليمن
+    assert mail.last_slot(config, day + 18 * 3600) == day + 17 * 3600
+    assert mail.last_slot(config, day + 6 * 3600) == day + 5 * 3600

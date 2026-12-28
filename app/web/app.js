@@ -48,7 +48,9 @@ function applyTheme(s = load('settings', {})) {
 }
 
 const offlineError = () => Object.assign(new Error('لا يوجد اتصال بالخادم. هذه العملية تحتاج اتصالاً.'), {offline: true});
+const drafts = {};  // فواتير لم تُحفظ بعد، تبقى عند الانتقال بين الشاشات
 function setSession(t, r, name, stay = false) {
+  if (!t || name !== me) { delete drafts.sale; delete drafts.purchase; }
   token = t; role = r; me = name; keep('role', r); keep('me', name);
   keep('token', stay ? t : '');
   sessionStorage.setItem('shop.token', stay ? '' : t);
@@ -148,11 +150,12 @@ function picker(items, label, onPick) {
   find.placeholder = label; a.firstChild.textContent = ''; find.ariaLabel = label;
   find.autocomplete = 'off';
   const box = el('div', {className: 'results'});
-  const exact = code => items.find(i => !i.frozen && (i.barcode === code || i.pack_barcode === code));
-  const choose = (i, pack) => { find.value = ''; box.replaceChildren(); note(''); onPick(i, pack); };
+  const colorOf = (i, code) => (i.extra || []).find(e => e.code === code);
+  const exact = code => items.find(i => !i.frozen && (i.barcode === code || i.pack_barcode === code || colorOf(i, code)));
+  const choose = (i, pack, variant) => { find.value = ''; box.replaceChildren(); note(''); onPick(i, pack, variant || ''); };
   function show() {
     const q = fold(find.value);
-    const found = !q ? [] : items.filter(i => !i.frozen).filter(i => fold(i.name).includes(q) || fold(i.category).includes(q) || (i.barcode || '').startsWith(q))
+    const found = !q ? [] : items.filter(i => !i.frozen).filter(i => fold(i.name).includes(q) || fold(i.category).includes(q) || (i.barcode || '').startsWith(q) || (i.extra || []).some(e => e.code.startsWith(q) || fold(e.label).includes(q)))
       .sort((x, y) => fold(y.name).startsWith(q) - fold(x.name).startsWith(q)).slice(0, 8);
     box.replaceChildren(...found.map(i => {
       const b = el('button', {type: 'button', className: 'result'}, el('span', null, i.name),
@@ -162,9 +165,9 @@ function picker(items, label, onPick) {
   }
   function byCode(code) {
     const it = exact(code);
-    if (it) return choose(it, it.pack_barcode === code);
+    if (it) return choose(it, it.pack_barcode === code, colorOf(it, code)?.label);
     find.value = code; show();
-    const frozen = items.find(i => i.frozen && (i.barcode === code || i.pack_barcode === code));
+    const frozen = items.find(i => i.frozen && (i.barcode === code || i.pack_barcode === code || colorOf(i, code)));
     note(frozen ? `الصنف «${frozen.name}» مجمّد` : 'باركود غير معروف: ' + code);
   }
   find.oninput = show;
@@ -178,19 +181,23 @@ function picker(items, label, onPick) {
   if (scan) { scan.textContent = '📷'; scan.ariaLabel = 'مسح الباركود بالكاميرا'; scan.classList.add('scan'); }
   return el('div', null, el('div', {className: 'findrow'}, a, scan), box);
 }
-// طريقة الدفع: نقداً أو آجل أو إحدى المحافظ
+// طريقة الدفع: نقداً (في صندوق المستخدم) أو آجل أو إحدى المحافظ
 async function payment(label, credit = true) {
-  const wallets = await api('wallets');
+  const wallets = (await api('wallets')).filter(w => !w.user_id);
   const [a, method] = select(label, [['cash', 'نقداً'], ...(credit ? [['credit', 'آجل']] : []), ...wallets.map(w => [String(w.id), `محفظة ${w.name}`])]);
   return {node: a, method, get wallet() { return Number(method.value) || null; }, get credit() { return method.value === 'credit'; }};
 }
-const boxes = async () => [['', 'الصندوق النقدي'], ...(await api('wallets')).map(w => [String(w.id), `محفظة ${w.name}`])];
+// المستخدم يرى صندوقه والمحافظ؛ والمدير يرى الصندوق الرئيسي وكل الصناديق
+const boxes = async () => [['', role === 'manager' ? 'الصندوق الرئيسي' : 'صندوقي'],
+  ...(await api('wallets')).filter(w => role === 'manager' || !w.user_id).map(w => [String(w.id), w.user_id ? w.name : `محفظة ${w.name}`])];
 const places = async () => (await api('warehouses')).map(w => [String(w.id), w.name]);
 function share(phone, text, channel) {
   if (native && native.share) return native.share(channel, phone, text);
   const url = channel === 'sms' ? `sms:${phone}?body=${encodeURIComponent(text)}` : `https://wa.me/${phone}?text=${encodeURIComponent(text)}`;
   window.open(url, '_blank');
 }
+// رقم يمني دون مفتاح الدولة
+const localPhone = text => { const p = String(text || '').replace(/\D/g, '').replace(/^00/, ''); return /^7\d{8}$/.test(p) ? '967' + p : p; };
 const itemOptions = (items, keep) => items.filter(keep || (() => true)).map(i => [i.id, i.name]);
 const partyOptions = list => list.map(p => [p.id, p.name]);
 
@@ -266,11 +273,11 @@ function recoverScreen(v, known) {
     await api('recover/finish', {name: name.value.trim(), code: code.value.trim(), pin: pin.value});
     await render(); note('تم تغيير الرمز. ادخل به الآن', true);
   }));
-  v.replaceChildren(card('يُرسل رمز تحقق إلى البريد المرتبط بالمستخدم، ويحتاج اتصالاً بالإنترنت.', a,
+  v.replaceChildren(card('يُرسل رمز تحقق إلى بريد المستخدم، وإن لم يكن له بريد فإلى بريد المحل. يحتاج اتصالاً بالإنترنت.', a,
     button('أرسل رمز التحقق', async () => {
       need(name.value.trim(), 'أدخل اسم المستخدم');
-      await api('recover/start', {name: name.value.trim()}, 60000);
-      second.hidden = false; note('أُرسل الرمز إلى بريدك', true);
+      const r = await api('recover/start', {name: name.value.trim()}, 90000);
+      second.hidden = false; note('أُرسل الرمز إلى ' + (r.to || 'البريد'), true);
     }), second), button('رجوع', () => render(), true));
 }
 
@@ -278,8 +285,8 @@ const GROUPS = [
   ['المبيعات', '#1B7F5B', [['sale', 'فاتورة مبيعات', '🛒'], ['invoices', 'الفواتير والمرتجع', '🧾'], ['customers', 'العملاء', '👥']]],
   ['المشتريات', '#2563A8', [['purchase', 'فاتورة مشتريات', '📥'], ['purchases', 'المشتريات ومرتجعها', '📑'], ['suppliers', 'الموردون', '🚚']]],
   ['الأصناف والمخازن', '#8A5A00', [['newitem', 'إضافة صنف', '➕'], ['items', 'الأصناف', '📦'], ['composite', 'صنف مركّب', '🧪'], ['warehouses', 'المخازن', '🏬'],
-    ['stocktake', 'الجرد', '📋'], ['labels', 'طباعة باركود و QR', '🏷️'], ['expiry', 'تواريخ الانتهاء', '⏳']]],
-  ['الصندوق والمحافظ', '#6B3FA0', [['vouchers', 'السندات', '💵'], ['wallets', 'المحافظ', '👛'], ['exchange', 'مصارفة وتحويل', '🔁'], ['cash', 'عدّ الصندوق', '🧮'], ['currencies', 'العملات', '💱']]],
+    ['stocktake', 'الجرد', '📋'], ['import', 'استيراد من إكسل', '📤'], ['labels', 'طباعة باركود و QR', '🏷️'], ['expiry', 'تواريخ الانتهاء', '⏳']]],
+  ['الصندوق والمحافظ', '#6B3FA0', [['boxes', 'صناديق المستخدمين', '🗃️'], ['vouchers', 'السندات', '💵'], ['wallets', 'المحافظ', '👛'], ['exchange', 'مصارفة وتحويل', '🔁'], ['cash', 'عدّ الصندوق', '🧮'], ['currencies', 'العملات', '💱']]],
   ['التقارير والمحاسبة', '#A8432A', [['reports', 'التقارير', '📊'], ['income', 'قائمة الدخل', '📈'], ['trial', 'ميزان المراجعة', '⚖️'], ['ledger', 'دفتر الأستاذ', '📒'],
     ['journal', 'سند قيد', '✍️'], ['opening', 'أرصدة افتتاحية', '🏁']]],
   ['الإعدادات', '#475569', [['shop', 'المحل والمظهر', '🎨'], ['users', 'المستخدمون', '🔐'], ['backup', 'النسخ الاحتياطي', '💾'], ['sync', 'المزامنة', '🔄']]]];
@@ -287,11 +294,12 @@ const GROUPS = [
 screen('home', 'الرئيسية', async v => {
   const me_ = await api('me').catch(() => null);
   if (me_) { role = me_.role; keep('role', role); setPerms(me_.perms); }
-  if (role === 'manager') api('backup/email', {auto: true}, 60000).catch(() => {});
+  scheduledBackup();
   const d = await api('dashboard').catch(x => { if (!x.offline) throw x; return null; });
   if (d) {
     await currencies();
     const stats = [['🛒', 'مبيعات اليوم', d.sales, '#1B7F5B'], d.cash !== undefined && ['💵', 'الصندوق', d.cash, '#2563A8'],
+      d.my_box !== undefined && ['🗃️', 'صندوقي', d.my_box, '#1D4E89'],
       ...Object.entries(d.foreign_cash || {}).map(([c, x]) => ['💱', `صندوق ${curName(c)}`, x, '#0E7490']),
       ...(d.wallets || []).map(w => ['👛', `${w.name}${w.currency ? ' — ' + curName(w.currency) : ''}`, w.amount, '#6B3FA0']),
       d.expenses !== undefined && ['🧾', 'مصروفات اليوم', d.expenses, '#A8432A'], d.returns !== undefined && ['↩️', 'مرتجع اليوم', d.returns, '#8A5A00'],
@@ -354,7 +362,7 @@ screen('sale', 'فاتورة مبيعات', async v => {
   const price = l => l.pack ? l.item.pack_price : l.item.price + Math.round(Object.entries(l.custom).reduce((t, [id, q]) => {
     const p = l.item.components.find(x => x.component_id == id); return t + (q - p.qty) * p.extra_price / 1000; }, 0));
   const lineTotal = l => Math.round(price(l) * l.qty / 1000);
-  const label = l => `${l.item.name}${l.pack ? ' (كرتون)' : ''} × ${count(l.qty)}`;
+  const label = l => `${l.item.name}${l.variant ? ' — ' + l.variant : ''}${l.pack ? ' (كرتون)' : ''} × ${count(l.qty)}`;
   const cartTotal = () => cart.reduce((t, l) => t + lineTotal(l), 0);
   // المبالغ بعملة الفاتورة
   function sums() {
@@ -379,6 +387,12 @@ screen('sale', 'فاتورة مبيعات', async v => {
         const remove = el('button', {type: 'button', className: 'x', ariaLabel: 'حذف السطر'}, '×');
         remove.onclick = () => { cart.splice(n, 1); showCart(); };
         const box = el('div', {className: 'entry'}, el('div', {className: 'line'}, el('span', null, l.item.name), unitPrice, qty, amount, remove));
+        const colors = [...new Set((l.item.extra || []).map(e => e.label).filter(Boolean))];
+        if (colors.length) {
+          const color = el('select', {ariaLabel: 'اللون أو النوع'}, el('option', {value: ''}, 'اللون / النوع'), colors.map(x => el('option', {value: x}, x)));
+          color.value = l.variant || ''; color.onchange = () => { l.variant = color.value; };
+          box.append(color);
+        }
         if (l.item.pack_size) {
           const unit = el('select', {ariaLabel: 'الوحدة'}, el('option', {value: ''}, l.item.unit), el('option', {value: '1'}, `كرتون (${l.item.pack_size})`));
           unit.value = l.pack ? '1' : ''; unit.onchange = () => { l.pack = !!unit.value; showCart(); };
@@ -399,9 +413,9 @@ screen('sale', 'فاتورة مبيعات', async v => {
     refresh();
   }
   // اختيار الصنف يضيفه مباشرة، وتكراره يزيد العدد
-  function put(it, pack) {
-    const same = cart.find(l => l.item.id === it.id && l.pack === pack && !Object.keys(l.custom).length);
-    if (same) same.qty += 1000; else cart.push({item: it, qty: 1000, pack, custom: {}});
+  function put(it, pack, variant = '') {
+    const same = cart.find(l => l.item.id === it.id && l.pack === pack && (l.variant || '') === variant && !Object.keys(l.custom).length);
+    if (same) same.qty += 1000; else cart.push({item: it, qty: 1000, pack, custom: {}, variant});
     showCart();
   }
   const find = picker(items, 'ابحث عن صنف أو باركود', put);
@@ -411,15 +425,16 @@ screen('sale', 'فاتورة مبيعات', async v => {
     held.replaceChildren(...saved.map(h => card(row(`فاتورة معلّقة — ${h.time}`, h.lines.length + ' سطر'),
       button('استرجاع', () => {
         need(!cart.length, 'احفظ الفاتورة الحالية أو علّقها أولاً');
-        for (const x of h.lines) { const it = items.find(i => i.id === x.id); if (it) cart.push({item: it, qty: x.qty, pack: x.pack, custom: x.custom}); }
+        for (const x of h.lines) { const it = items.find(i => i.id === x.id); if (it) cart.push({item: it, qty: x.qty, pack: x.pack, custom: x.custom, variant: x.variant || ''}); }
         customer.value = h.customer; memo.value = h.note || '';
         keep('parked', load('parked', []).filter(y => y.key !== h.key)); showCart(); showHeld();
       }, true))));
   }
+  const line = l => ({id: l.item.id, qty: l.qty, pack: l.pack, custom: l.custom, variant: l.variant || ''});
   const park = button('تعليق الفاتورة', () => {
     need(cart.length, 'الفاتورة فارغة');
     keep('parked', [...load('parked', []), {key: uuid(), time: new Date().toLocaleTimeString('ar'), customer: customer.value, note: memo.value,
-      lines: cart.map(l => ({id: l.item.id, qty: l.qty, pack: l.pack, custom: l.custom}))}]);
+      lines: cart.map(line)}]);
     cart.length = 0; showCart(); showHeld();
   }, true);
   discount.oninput = paid.oninput = pay.method.onchange = refresh;
@@ -432,9 +447,11 @@ screen('sale', 'فاتورة مبيعات', async v => {
     need(t.rest === 0 || customer.value, 'البيع الآجل يتطلب اختيار العميل');
     const sale = {client_ref: ref, customer_id: customer.value ? Number(customer.value) : null, wallet_id: pay.wallet, warehouse_id: Number(place.value),
       paid: paid.value === '' ? (pay.credit ? 0 : null) : minor(paid.value), discount: minor(discount.value), currency: currency.value || null, note: memo.value.trim() || null,
-      rows: cart.map(l => ({item_id: l.item.id, qty: l.qty, pack: l.pack, components: Object.keys(l.custom).length ? l.custom : null}))};
+      rows: cart.map(l => ({item_id: l.item.id, qty: l.qty, pack: l.pack, variant: l.variant || null, components: Object.keys(l.custom).length ? l.custom : null}))};
     try {
-      location.hash = 'doc/' + (await api('sales', sale)).id;
+      const saved = await api('sales', sale);
+      leaveClean();
+      location.hash = 'doc/' + saved.id;
     } catch (x) {
       if (!x.offline) throw x;
       const rate = sale.currency ? rateNow() : 0;
@@ -445,6 +462,7 @@ screen('sale', 'فاتورة مبيعات', async v => {
       sale.at = new Date().toISOString();
       sale.rows.forEach((r, n) => { r.charged = price(cart[n]); });
       sellOffline(sale, baseTotal);
+      leaveClean();
       v.replaceChildren(shop.top, card(el('h3', null, 'حُفظت الفاتورة على الجهاز'), row('رقم مؤقت', ref.slice(0, 8)),
         cart.map(l => row(label(l), money(lineTotal(l)))), row(`الإجمالي (${curName(sale.currency)})`, money(total)),
         row('المدفوع', money(sale.paid ?? total)), sale.note && row('ملاحظة', sale.note), el('small', {className: 'noprint'}, 'تُرسل تلقائياً عند عودة الاتصال.')), shop.bottom,
@@ -452,6 +470,17 @@ screen('sale', 'فاتورة مبيعات', async v => {
     }
   });
   v.append(held, card(el('div', {className: 'trio'}, pay.node, c, w), m), card(find, list), card(summary, can('discount') && e, d, nt, save, park));
+  const old = drafts.sale;
+  delete drafts.sale;
+  if (old) {
+    customer.value = old.customer; currency.value = old.currency; place.value = old.place; memo.value = old.note;
+    pay.method.value = old.method; discount.value = old.discount; paid.value = old.paid; ref = old.ref;
+    for (const x of old.lines) { const it = items.find(i => i.id === x.id); if (it) cart.push({item: it, qty: x.qty, pack: x.pack, custom: x.custom, variant: x.variant}); }
+  }
+  guard = {name: 'sale', dirty: () => cart.length > 0, keep: [], save: () => {
+    drafts.sale = {customer: customer.value, currency: currency.value, place: place.value, note: memo.value, method: pay.method.value,
+      discount: discount.value, paid: paid.value, ref, lines: cart.map(line)};
+  }};
   showCart(); showHeld();
 }, 'sale');
 
@@ -469,17 +498,16 @@ screen('doc', 'تفاصيل الفاتورة', async (v, id) => {
   const d = await api('docs/' + Number(id));
   const shop = await shopHeader();
   await currencies();
-  v.append(shop.top, card(d.voided_by && row('الحالة', 'ملغاة'), row('النوع', TYPES[d.type]), row('الرقم', d.id), row('التاريخ', d.created), d.party && row('الطرف', d.party), d.wallet && row('المحفظة', d.wallet), d.user && row('البائع / المستخدم', d.user), d.warehouse && row('المخزن', d.warehouse), d.memo && row('تنبيه', d.memo),
+  v.append(shop.top, card(d.voided_by && row('الحالة', 'ملغاة'), row('النوع', TYPES[d.type]), row('الرقم', d.id), row('التاريخ', d.created), d.party && row('الطرف', d.party), d.wallet && row('الصندوق / المحفظة', d.wallet), d.user && row('البائع / المستخدم', d.user), d.warehouse && row('المخزن', d.warehouse), d.memo && row('تنبيه', d.memo),
     totals(d), d.note && row('ملاحظة', d.note)));
   if (d.type === 'sale') {
     const amount = d.currency ? `${money(d.fx_total)} ${curName(d.currency)}` : `${money(d.total)} ${BASE}`;
     const rest = d.currency ? d.fx_total - d.fx_paid : d.total - d.paid;
     const text = [shop.name, `فاتورة رقم ${d.id} — ${d.created.slice(0, 10)}`, ...d.lines.map(l => `• ${l.name} × ${count(l.qty)} = ${money(l.amount)}`),
       `الإجمالي: ${amount}`, rest > 0 ? `المتبقي عليكم: ${money(rest)}` : '', d.note ? `ملاحظة: ${d.note}` : ''].filter(Boolean).join('\n');
-    let phone = (d.phone || '').replace(/\D/g, '').replace(/^00/, '');
-    if (/^7\d{8}$/.test(phone)) phone = '967' + phone;  // رقم يمني دون مفتاح الدولة
-    v.append(el('div', {className: 'noprint card tint'}, button('طباعة', printPage),
-      cols(button('واتساب', () => share(phone, text, 'whatsapp'), true), button('رسالة نصية', () => share(phone, text, 'sms'), true)),
+    const phone = localPhone(d.phone);
+    v.append(el('div', {className: 'noprint card tint'},
+      cols(button('واتساب (نص)', () => share(phone, text, 'whatsapp'), true), button('رسالة نصية', () => share(phone, text, 'sms'), true)),
       button('فاتورة جديدة', () => { location.hash = 'sale'; }, true)));
   }
   const canReturn = !d.voided_by && (d.type === 'sale' && can('returns') || d.type === 'purchase' && can('purchases'));
@@ -503,7 +531,8 @@ screen('doc', 'تفاصيل الفاتورة', async (v, id) => {
     }
     v.append(box);
   }
-  v.append(shop.bottom, button('طباعة', printPage));
+  const client = d.type === 'sale' ? (d.phone || '') : '';
+  v.append(shop.bottom, outputs(v, `فاتورة ${d.id}`, localPhone(client)));
   if (can('void') && d.type === 'sale' && !d.voided_by && !d.lines.some(l => l.ret_qty)) {
     const [a, reason] = input('سبب الإلغاء');
     v.append(el('div', {className: 'card noprint'}, a, button('إلغاء الفاتورة', async () => {
@@ -529,9 +558,10 @@ screen('items', 'الأصناف', async v => {
   const items = await api('items');
   const [a, find] = input('بحث بالاسم أو الباركود');
   const box = el('div');
-  const show = () => box.replaceChildren(...items.filter(i => fold(i.name).includes(fold(find.value)) || fold(i.category).includes(fold(find.value)) || i.barcode === find.value || i.pack_barcode === find.value).map(i => card(
+  const show = () => box.replaceChildren(...items.filter(i => fold(i.name).includes(fold(find.value)) || fold(i.category).includes(fold(find.value)) || i.barcode === find.value || i.pack_barcode === find.value || (i.extra || []).some(e => e.code === find.value)).map(i => card(
     row(i.name, money(i.price)),
     i.category && el('small', null, i.category), i.barcode && el('small', null, ' باركود: ' + i.barcode),
+    i.extra?.length > 0 && el('small', null, ' | ألوان/باركودات أخرى: ' + i.extra.map(e => e.label || e.code).join('، ')),
     i.kind === 'composite' ? row('يمكن تركيب', i.available + ' علبة') : row('المتوفر', `${count(i.qty)} ${i.unit}`),
     i.pack_size > 0 && row(`كرتون (${i.pack_size})`, money(i.pack_price)),
     isLow(i) && el('strong', {className: 'warn'}, 'قارب على النفاد'),
@@ -584,6 +614,30 @@ screen('shop', 'إعدادات النظام', async v => {
 }, 'settings');
 
 const UNITS = ['حبة', 'جرام', 'مل', 'كيلو', 'لتر', 'علبة'];
+// وحدة من القائمة أو أي وحدة يكتبها المستخدم
+function unitField(items, value) {
+  const list = [...new Set([...UNITS, ...items.map(i => i.unit).filter(Boolean)])];
+  const [a, pick] = select('الوحدة', [...list.map(x => [x, x]), ['', '➕ وحدة أخرى…']]);
+  const [b, own] = input('اسم الوحدة الجديدة'); own.maxLength = 30;
+  pick.value = value && list.includes(value) ? value : list[0];
+  b.hidden = true; pick.onchange = () => { b.hidden = !!pick.value; if (!pick.value) own.focus(); };
+  return {nodes: [a, b], get value() { return pick.value || own.value.trim(); }};
+}
+// أكثر من باركود للصنف الواحد، ولكل باركود لون أو وصف
+function codeList(extra) {
+  const box = el('div'), rows = [];
+  function add(code = '', label = '') {
+    const [a, c] = input('باركود إضافي', 'text', code), [b, l] = input('اللون / النوع', 'text', label);
+    l.maxLength = 60; c.maxLength = 64;
+    const r = {c, l};
+    const node = el('div', {className: 'entry'}, cols(a, b), cols(scanButton(x => { c.value = x; }),
+      button('حذف هذا الباركود', () => { rows.splice(rows.indexOf(r), 1); node.remove(); }, true)));
+    rows.push(r); box.append(node);
+  }
+  for (const e of extra || []) add(e.code, e.label);
+  return {nodes: [box, button('+ باركود آخر لنفس الصنف (ألوان)', () => add(), true)],
+    values: () => rows.map(r => ({code: r.c.value.trim(), label: r.l.value.trim()})).filter(x => x.code)};
+}
 // حقول الصنف مشتركة بين الإضافة والتعديل
 function itemForm(items, it) {
   const [g, category] = input('المجموعة', 'text', it?.category || '');
@@ -595,9 +649,10 @@ function itemForm(items, it) {
     [c, size] = input('عدد الوحدات في الكرتون (صفر = لا يوجد)', 'number', it?.pack_size || 0),
     [d, packPrice] = input('سعر بيع الكرتون', 'number', it ? it.pack_price / 100 : ''), [e, packCode] = input('باركود الكرتون', 'text', it?.pack_barcode || ''),
     [f, min] = input('نبّهني عندما تصل الكمية إلى', 'number', (it?.min_qty || 0) / 1000);
+  const more = codeList(it?.extra);
   return {
-    nodes: [g, names, stock && k, a, b, scanButton(x => { code.value = x; }), stock && [c, d, e, f]],
-    values: () => ({category: category.value.trim(), price: minor(price.value), buy_price: stock ? minor(buy.value) : 0, barcode: code.value.trim() || null,
+    nodes: [g, names, stock && k, a, b, scanButton(x => { code.value = x; }), more.nodes, stock && [c, d, e, f]],
+    values: () => ({extra: more.values(), category: category.value.trim(), price: minor(price.value), buy_price: stock ? minor(buy.value) : 0, barcode: code.value.trim() || null,
       pack_size: stock ? Math.round(Number(size.value || 0)) : 0, pack_price: stock ? minor(packPrice.value) : 0,
       pack_barcode: stock ? packCode.value.trim() || null : null, min_qty: stock ? milli(min.value) : 0}),
   };
@@ -623,25 +678,30 @@ screen('edititem', 'تعديل صنف', async (v, id) => {
     }, true)));
 }, 'items');
 
+let lastItem = null;  // آخر وحدة ومجموعة ومخزن، لإدخال الأصناف تباعاً
 screen('newitem', 'إضافة صنف', async v => {
   const items = await api('items');
-  const [a, name] = input('اسم الصنف'), [b, unit] = select('الوحدة', UNITS.map(x => [x, x]));
-  const form = itemForm(items);
+  const [a, name] = input('اسم الصنف'), unit = unitField(items, lastItem?.unit);
+  const form = itemForm(items, undefined);
   const [c, qty] = input('الكمية الموجودة الآن (اختياري)', 'number'), [d, expiry] = input('تاريخ الانتهاء (اختياري)', 'date'),
     [w, place] = select('المخزن', await places());
-  v.append(card(a, b, form.nodes), card(el('h3', null, 'الرصيد الحالي'), c, d, w,
+  if (lastItem) place.value = lastItem.place;
+  const nodes = card(a, unit.nodes, form.nodes);
+  if (lastItem) nodes.querySelector('input[list=groups]').value = lastItem.group;
+  const back = drafts.purchase;
+  v.append(back ? card('بعد الحفظ تعود إلى فاتورة المشتريات ويُضاف الصنف إليها.', button('العودة إلى الفاتورة', () => { location.hash = 'purchase'; }, true)) : false,
+    nodes, card(el('h3', null, 'الرصيد الحالي'), c, d, w,
     el('small', null, 'تُحسب قيمة الكمية بسعر الشراء وتضاف إلى رأس المال. اتركها فارغة إن كنت ستشتريها بفاتورة مشتريات.')),
     button('حفظ الصنف', async () => {
       need(name.value.trim(), 'أدخل اسم الصنف');
+      need(unit.value, 'أدخل اسم الوحدة');
       need(!expiry.value || milli(qty.value) > 0, 'تاريخ الانتهاء يحتاج كمية؛ أو أدخله في فاتورة المشتريات');
-      await api('items', {name: name.value.trim(), unit: unit.value, ...form.values(), qty: milli(qty.value), expiry: expiry.value || null, warehouse_id: Number(place.value)});
-      const keepUnit = unit.value, keepPlace = place.value, group = form.values().category, done = name.value.trim();
+      const saved = await api('items', {name: name.value.trim(), unit: unit.value, ...form.values(), qty: milli(qty.value), expiry: expiry.value || null, warehouse_id: Number(place.value)});
+      lastItem = {unit: unit.value, place: place.value, group: form.values().category};
+      const done = name.value.trim();
+      if (back) { back.add.push(saved.id); location.hash = 'purchase'; return; }
       await render();
-      const next = $('view');
-      next.querySelector('select').value = keepUnit;
-      next.querySelector('input[list=groups]').value = group;
-      next.querySelectorAll('select')[1].value = keepPlace;
-      next.querySelector('input').focus(); window.scrollTo(0, 0);
+      $('view').querySelector('input').focus(); window.scrollTo(0, 0);
       note(`تم حفظ «${done}». أدخل الصنف التالي.`, true);
     }));
 }, 'items');
@@ -715,6 +775,25 @@ screen('purchase', 'فاتورة مشتريات', async v => {
     rows.push(r); box.append(node); refresh();
   }
   freight.oninput = refresh; refresh();
+  const snapshot = () => ({supplier: supplier.value, currency: currency.value, freight: freight.value, paid: paid.value, place: place.value, note: memo.value,
+    method: pay.method.value, add: [],
+    rows: rows.map(x => ({id: x.item.id, qty: x.qty.value, cost: x.cost.value, unit: x.unit.value, expiry: x.expiry.value}))});
+  guard = {name: 'purchase', dirty: () => rows.length > 0, keep: ['newitem'], save: () => { drafts.purchase = snapshot(); }};
+  const old = drafts.purchase;
+  delete drafts.purchase;
+  if (old) {
+    if (suppliers.some(p => String(p.id) === old.supplier)) supplier.value = old.supplier;
+    currency.value = old.currency; freight.value = old.freight; paid.value = old.paid; place.value = old.place; memo.value = old.note; pay.method.value = old.method;
+    for (const x of old.rows) {
+      const it = items.find(i => i.id === x.id);
+      if (!it) continue;
+      addRow(it);
+      const r = rows[rows.length - 1];
+      r.unit.value = x.unit; r.qty.value = x.qty; r.cost.value = x.cost; r.expiry.value = x.expiry;
+    }
+    for (const id of old.add) { const it = items.find(i => i.id === id); if (it) addRow(it); }
+    old.add = []; refresh();
+  }
   v.append(card(el('div', {className: 'trio'}, a, pay.node, w), m), card(picker(items, 'ابحث عن صنف أو باركود', addRow), link('صنف غير موجود؟ أضفه', '#newitem')), box, summary,
     card(cols(b, c), nt, button('حفظ الفاتورة', async () => {
       need(rows.length && rows.every(r => milli(r.qty.value) > 0 && minor(r.cost.value) > 0), 'أضف الأصناف وأكمل الكمية والسعر');
@@ -722,6 +801,7 @@ screen('purchase', 'فاتورة مشتريات', async v => {
         paid: paid.value === '' ? (pay.credit ? 0 : total()) : minor(paid.value), wallet_id: pay.wallet, warehouse_id: Number(place.value),
         expiry: rows.map(x => x.expiry.value || null),
         rows: rows.map(x => ({item_id: x.item.id, qty: milli(x.qty.value) * Number(x.unit.value), value: lineValue(x)}))});
+      leaveClean();
       location.hash = 'doc/' + r.id; note('تم حفظ فاتورة المشتريات', true);
     })));
 }, 'purchases');
@@ -754,7 +834,7 @@ screen('wallets', 'المحافظ', async v => {
   const list = await api('wallets'), d = await api('dashboard');
   await currencies();
   const [a, name] = input('اسم محفظة جديدة');
-  v.append(list.map(w => {
+  v.append(list.filter(w => !w.user_id).map(w => {
     const amounts = d.wallets.filter(x => x.id === w.id);
     return card(el('h3', null, w.name), amounts.length ? amounts.map(x => row(curName(x.currency), money(x.amount))) : row('الرصيد', '0'));
   }), card(a, button('إضافة محفظة', async () => {
@@ -829,14 +909,14 @@ screen('statement', 'كشف حساب ومطابقة', async (v, kind, id) => {
       el('div', {className: 'sign'}, el('span', null, 'توقيع المحل: ........'), el('span', null, `توقيع ${kind === 'customer' ? 'العميل' : 'المورد'}: ........`))));
   };
   currency.onchange = start.onchange = end.onchange = show;
-  const phone = () => { const p = (party.phone || '').replace(/\D/g, '').replace(/^00/, ''); return /^7\d{8}$/.test(p) ? '967' + p : p; };
-  v.append(el('div', {className: 'noprint'}, card(a, cols(b, c))), shop.top, box, shop.bottom, button('طباعة', printPage),
-    button('إرسال المطابقة واتساب', () => share(phone(), message, 'whatsapp'), true), button('رسالة نصية', () => share(phone(), message, 'sms'), true));
+  const phone = localPhone(party.phone);
+  v.append(el('div', {className: 'noprint'}, card(a, cols(b, c))), shop.top, box, shop.bottom, outputs(v, `كشف حساب ${party.name}`, phone),
+    cols(button('إرسال المطابقة واتساب', () => share(phone, message, 'whatsapp'), true), button('رسالة نصية', () => share(phone, message, 'sms'), true)));
   await show();
 }, 'parties', 'reports', 'purchases');
 
 const REPORTS = [['profit', 'الأرباح حسب الصنف'], ['sale', 'المبيعات'], ['sale_return', 'مرتجع المبيعات'], ['purchase', 'المشتريات'],
-  ['purchase_return', 'مرتجع المشتريات'], ['vouchers', 'السندات والمصروفات'], ['all', 'كل الحركات'], ['stock', 'المخزون الحالي'], ['debts', 'الديون']];
+  ['purchase_return', 'مرتجع المشتريات'], ['vouchers', 'السندات والمصروفات'], ['all', 'كل الحركات'], ['count', 'جرد: الصنف والعدد'], ['inventory', 'جرد: الصنف والعدد والسعر والإجمالي'], ['stock', 'المخزون بسعر التكلفة'], ['capital', 'رأس المال'], ['debts', 'الديون']];
 screen('reports', 'التقارير', async v => {
   const shop = await shopHeader();
   await currencies();
@@ -847,7 +927,7 @@ screen('reports', 'التقارير', async v => {
   const show = async () => {
     const r = await api(`report?start=${start.value || '2000-01-01'}&end=${end.value || today}`);
     const title = el('h3', null, REPORTS.find(x => x[0] === kind.value)[1]);
-    const dated = !['stock', 'debts'].includes(kind.value);
+    const dated = !['count', 'inventory', 'stock', 'capital', 'debts'].includes(kind.value);
     const head = card(title, dated ? row(`من ${start.value}`, `إلى ${end.value}`) : row('حتى الآن', today));
     let body;
     const sum = (list, key) => list.reduce((t, x) => t + x[key], 0);
@@ -855,6 +935,19 @@ screen('reports', 'التقارير', async v => {
       body = [table(['الصنف', 'العدد', 'المبيعات', 'التكلفة', 'الربح'], [...r.items.map(i => [i.name, count(i.qty), money(i.sales), money(i.cost), money(i.profit)]),
         ['المجموع', '', money(sum(r.items, 'sales')), money(sum(r.items, 'cost')), money(sum(r.items, 'profit'))]]),
         card(row('الإيرادات', money(r.revenue)), row('التكاليف والمصروفات', money(r.expenses)), row('صافي الربح', money(r.net_profit)))];
+    } else if (kind.value === 'count') {
+      body = [table(['الصنف', 'العدد'], r.stock.map(i => [i.name, `${count(i.qty)} ${i.unit}`])), card(row('عدد الأصناف', r.stock.length))];
+    } else if (kind.value === 'inventory') {
+      const value = i => Math.round(i.price * i.qty / 1000);
+      body = [table(['الصنف', 'العدد', 'سعر البيع', 'الإجمالي'], r.stock.map(i => [i.name, `${count(i.qty)} ${i.unit}`, money(i.price), money(value(i))])),
+        card(row('عدد الأصناف', r.stock.length), row('الإجمالي بسعر البيع', money(r.stock.reduce((t, i) => t + value(i), 0))))];
+    } else if (kind.value === 'capital') {
+      const c = await api('reports/capital');
+      body = [card(el('h3', null, 'ما لدى المحل'), row('الصندوق الرئيسي', money(c.cash)), row('صناديق المستخدمين', money(c.boxes)), row('المحافظ', money(c.wallets)),
+        row('البضاعة (بسعر التكلفة)', money(c.stock)), row('ديون لنا عند العملاء', money(c.customers)), row('المجموع', money(c.assets))),
+        card(el('h3', null, 'ما على المحل'), row('ديون للموردين', money(c.suppliers))),
+        card(row('صافي رأس المال الحالي', money(c.net))),
+        card(row('رأس المال المدخل', money(c.invested)), row('الأرباح', money(c.profit)), row('مسحوبات المالك', money(c.drawings)))];
     } else if (kind.value === 'stock') {
       body = [table(['الصنف', 'الكمية', 'القيمة'], [...r.stock.map(i => [i.name, `${count(i.qty)} ${i.unit}`, money(i.value)]), ['المجموع', '', money(sum(r.stock, 'value'))]])];
     } else if (kind.value === 'debts') {
@@ -872,7 +965,7 @@ screen('reports', 'التقارير', async v => {
     box.replaceChildren(head, ...body);
   };
   kind.onchange = start.onchange = end.onchange = () => show().catch(x => note(x.message));
-  v.append(el('div', {className: 'noprint'}, card(a, cols(b, c))), shop.top, box, shop.bottom, button('طباعة', printPage));
+  v.append(el('div', {className: 'noprint'}, card(a, cols(b, c))), shop.top, box, shop.bottom, outputs(v, 'تقرير'));
   await show();
 }, 'reports');
 
@@ -886,7 +979,8 @@ function barcodeImage(code, qr) {
   return svg;
 }
 screen('labels', 'طباعة باركود و QR', async v => {
-  const items = await api('items');
+  const items = (await api('items')).flatMap(i => [i, ...(i.extra || []).map(e => ({...i, id: i.id + ':' + e.code, barcode: e.code, pack_barcode: null, extra: [],
+    name: e.label ? `${i.name} — ${e.label}` : `${i.name} (${e.code})`}))]);
   const [a, kind] = select('النوع', [['bar', 'باركود'], ['qr', 'رمز QR']]);
   const chosen = new Map(), list = el('div'), sheet = el('div', {className: 'labels'});
   const draw = () => {
@@ -976,14 +1070,57 @@ screen('stocktake', 'الجرد', async (v, at = '1') => {
   }));
 }, 'items');
 
+screen('boxes', 'صناديق المستخدمين', async v => {
+  const list = await api('boxes'), d = await api('dashboard');
+  await currencies();
+  v.append(card(row('الصندوق الرئيسي', money(d.cash)), Object.entries(d.foreign_cash || {}).map(([c, x]) => row(curName(c), money(x))),
+    el('small', null, 'المطابقة: أدخل المبلغ الذي استلمت عدّه، ويُسجَّل الفرق عجزاً أو زيادة. الترحيل: ينقل المبلغ إلى الصندوق الرئيسي.')));
+  if (!list.length) return v.append(card('لا توجد صناديق بعد. يُنشأ صندوق لكل مستخدم تضيفه.'), link('إضافة مستخدم', '#users'));
+  for (const w of list) {
+    const amounts = w.amounts.length ? w.amounts : [{currency: null, amount: 0}];
+    v.append(card(el('h3', null, `${w.name}${w.active ? '' : ' (المستخدم موقوف)'}`), amounts.map(x => {
+      const code = x.currency || null;
+      const [a, counted] = input(`المبلغ المعدود (${curName(code)})`, 'number');
+      return el('div', {className: 'entry'}, row(`رصيد ${curName(code)}`, money(x.amount)), a, cols(
+        button('مطابقة', async () => {
+          need(counted.value !== '', 'أدخل المبلغ المعدود');
+          const gap = minor(counted.value) - x.amount;
+          if (gap && !confirm(`الفرق ${money(Math.abs(gap))} ${gap < 0 ? 'عجز' : 'زيادة'}. تسجيله؟`)) return;
+          if (gap) await api('cash-count', {wallet_id: w.id, counted: minor(counted.value), currency: code});
+          await render(); note(gap ? 'سُجلت المطابقة بالفرق' : 'الصندوق مطابق', true);
+        }, true),
+        x.amount > 0 ? button('ترحيل للرئيسي', async () => {
+          if (!confirm(`ترحيل ${money(x.amount)} ${curName(code)} من «${w.name}» إلى الصندوق الرئيسي؟`)) return;
+          await api('exchange', {source_wallet: w.id, target_wallet: null, source: code, target: code, amount: x.amount, received: x.amount, memo: 'ترحيل ' + w.name});
+          await render(); note('تم الترحيل', true);
+        }) : false));
+    })));
+  }
+}, 'manager');
+
+screen('import', 'استيراد الأصناف من إكسل', async v => {
+  const result = el('div');
+  const [a, file] = input('ملف الأصناف (xlsx أو csv)', 'file'); file.accept = '.xlsx,.csv';
+  v.append(card('١- نزّل القالب واملأه: اسم الصنف وسعر البيع مطلوبان، وأكثر من باركود تُفصل بفاصلة.',
+    button('تنزيل قالب إكسل', async () => saveFile((await api('import/template')).data, 'قالب الأصناف.xlsx', XLSX), true)),
+    card('٢- اختر الملف بعد تعبئته.', a, button('استيراد', async () => {
+      need(file.files.length, 'اختر الملف أولاً');
+      need(file.files[0].size < 3000000, 'الملف كبير جداً؛ قسّمه');
+      const r = await api('import/items', {data: await readBase64(file.files[0])}, 120000);
+      result.replaceChildren(card(row('أُضيف', r.added), row('لم يُضف', r.skipped.length),
+        r.skipped.map(x => el('small', {className: 'warn'}, `سطر ${x.line} ${x.name}: ${x.reason}`, el('br')))));
+      file.value = ''; api('items').catch(() => {});
+    })), result);
+}, 'items');
+
 screen('cash', 'عدّ الصندوق', async v => {
   const rates = await currencies(), d = await api('dashboard');
   const [m, currency] = select('العملة', active(rates)), [a, counted] = input('المبلغ المعدود فعلياً', 'number');
   const [x, box] = select('الصندوق أو المحفظة', await boxes());
   const expected = el('div');
   const balance = () => box.value ? d.wallets.find(w => w.id == box.value && (w.currency || '') === currency.value)?.amount || 0
-    : currency.value ? d.foreign_cash[currency.value] || 0 : d.cash;
-  const show = () => expected.replaceChildren(row('الرصيد المفترض', money(balance())));
+    : role !== 'manager' ? (currency.value ? 0 : d.my_box || 0) : currency.value ? d.foreign_cash[currency.value] || 0 : d.cash;
+  const show = () => expected.replaceChildren(role !== 'manager' && currency.value && !box.value ? '' : row('الرصيد المفترض', money(balance())));
   currency.onchange = box.onchange = show; show();
   v.append(card(x, m, expected, a, button('تسجيل العدّ', async () => {
     need(counted.value !== '', 'أدخل المبلغ');
@@ -1007,8 +1144,8 @@ screen('exchange', 'مصارفة العملات', async v => {
     [c, target] = select('إلى صندوق', options), [e, received] = input('المبلغ المستلم فعلاً', 'number'), [f, memo] = input('اسم الصرّاف');
   const [x, from] = select('المصدر', await boxes()), [y, to] = select('الوجهة', await boxes());
   if (options.length > 1) target.value = options[1][0];
-  v.append(card(row(BASE, money(d.cash)), Object.entries(d.foreign_cash).map(([k, x]) => row(curName(k), money(x))),
-    d.wallets.map(w => row(`محفظة ${w.name} — ${curName(w.currency)}`, money(w.amount)))),
+  v.append(card(row(role === 'manager' ? BASE : 'صندوقي', money(role === 'manager' ? d.cash : d.my_box || 0)), Object.entries(d.foreign_cash || {}).map(([k, x]) => row(curName(k), money(x))),
+    (d.wallets || []).map(w => row(`محفظة ${w.name} — ${curName(w.currency)}`, money(w.amount)))),
     card(x, a, b, y, c, e, f, button('حفظ المصارفة', async () => {
       need(source.value !== target.value || from.value !== to.value, 'اختر صندوقين أو عملتين مختلفتين'); need(minor(amount.value) > 0 && minor(received.value) > 0, 'أدخل المبلغين');
       await api('exchange', {source_wallet: Number(from.value) || null, target_wallet: Number(to.value) || null, source: source.value || null, amount: minor(amount.value), target: target.value || null,
@@ -1068,7 +1205,7 @@ screen('users', 'المستخدمون والصلاحيات', async (v, id) => {
   const table_ = card(el('h3', null, 'الصلاحيات'), checks.map(x => x.node));
   r.onchange = () => { table_.hidden = r.value === 'manager'; }; r.onchange();
   v.append(card(users.map(u => el('a', {className: 'row plain', href: '#users/' + u.id}, el('span', null, u.name),
-      el('strong', null, u.role === 'manager' ? 'مدير' : `${u.perms.length} صلاحية`)))),
+      el('strong', {className: u.active ? '' : 'warn'}, !u.active ? 'موقوف' : u.role === 'manager' ? 'مدير' : `${u.perms.length} صلاحية`)))),
     card(el('h3', null, editing ? `تعديل ${editing.name}` : 'مستخدم جديد'), a, b, c, d), table_,
     button(editing ? 'حفظ التعديل' : 'إضافة المستخدم', async () => {
       const picked = checks.filter(x => x.box.checked).map(x => x.key);
@@ -1078,23 +1215,36 @@ screen('users', 'المستخدمون والصلاحيات', async (v, id) => {
         await api('users', {name: name.value.trim(), pin: pin.value, role: r.value, perms: picked, email: email.value.trim()});
       }
       location.hash = 'users'; await render(); note('تم الحفظ', true);
-    }), editing && button('مستخدم جديد', () => { location.hash = 'users'; }, true));
+    }), editing && editing.name !== me && button(editing.active ? '⛔ إيقاف المستخدم' : 'إعادة تفعيل المستخدم', async () => {
+      if (editing.active && !confirm(`إيقاف «${editing.name}»؟ لن يستطيع الدخول حتى تعيد تفعيله.`)) return;
+      await api('users/' + editing.id, {role: editing.role, perms: editing.perms, pin: '', email: editing.email, active: !editing.active});
+      await render(); note(editing.active ? 'أُوقف المستخدم' : 'أُعيد تفعيل المستخدم', true);
+    }, true), editing && button('مستخدم جديد', () => { location.hash = 'users'; }, true));
 }, 'manager');
+
+// يطلب من البرنامج إرسال النسخة إن حان موعدها، أياً كان المستخدم
+const scheduledBackup = () => { if (token) api('backup/email', {auto: true}, 60000).catch(() => {}); };
+setInterval(scheduledBackup, 600000);
 
 async function mailCard() {
   const s = await api('mail');
   const [a, email] = input('بريد الإرسال (Gmail)', 'email', s.email),
     [b, password] = input(s.configured ? 'كلمة مرور التطبيق (محفوظة؛ اتركها فارغة)' : 'كلمة مرور التطبيق (16 حرفاً)', 'password'),
-    [c, to] = input('أرسل النسخ إلى (فارغ = نفس البريد)', 'email', s.to);
+    [c, to] = input('بريد الفرع الذي تصل إليه النسخ (فارغ = نفس البريد)', 'email', s.to);
   const auto = el('input', {type: 'checkbox', checked: s.auto});
-  const save = () => api('mail', {email: email.value.trim(), password: password.value, to: to.value.trim(), auto: auto.checked});
+  const [h, hour] = select('وقت أول نسخة في اليوم', Array.from({length: 24}, (_, n) => [n, `${n % 12 || 12} ${n < 12 ? 'صباحاً' : 'مساءً'}`]));
+  const [t, times] = select('عدد المرات في اليوم', [[1, 'مرة'], [2, 'مرتان'], [3, '3 مرات'], [4, '4 مرات'], [6, '6 مرات'], [12, '12 مرة'], [24, 'كل ساعة']]);
+  hour.value = s.hour; times.value = s.times;
+  const save = () => api('mail', {email: email.value.trim(), password: password.value, to: to.value.trim(), auto: auto.checked, hour: Number(hour.value), times: Number(times.value)});
   return card(el('h3', null, 'النسخ الاحتياطي بالبريد'), a, b, c,
-    el('label', {className: 'perm'}, el('span', null, 'إرسال نسخة تلقائياً كل يوم عند فتح البرنامج'), auto),
+    el('label', {className: 'perm'}, el('span', null, 'إرسال النسخ تلقائياً حسب المواعيد'), auto), cols(h, t),
+    el('small', null, 'الإعداد واحد لكل مستخدمي هذا الهاتف. يُرسل في الموعد والتطبيق مفتوح، وما فات يُرسل عند فتحه.'),
     s.last ? row('آخر إرسال', new Date(s.last * 1000).toLocaleString('ar-EG-u-nu-latn')) : false,
+    s.error ? el('strong', {className: 'warn'}, 'آخر محاولة تلقائية فشلت: ' + s.error) : false,
     button('حفظ إعدادات البريد', async () => { await save(); await render(); note('تم الحفظ', true); }),
     button('إرسال نسخة الآن', async () => {
       await save();
-      const r = await api('backup/email', {auto: false}, 60000);
+      const r = await api('backup/email', {auto: false}, 90000);
       await render(); note('أُرسلت النسخة إلى ' + r.to, true);
     }, true),
     el('small', null, 'كلمة مرور التطبيق ليست كلمة مرور بريدك: فعّل «التحقق بخطوتين» في حساب Google ثم أنشئها من myaccount.google.com/apppasswords. ويُستخدم هذا البريد أيضاً لإرسال رمز استرجاع الدخول.'));
@@ -1145,7 +1295,20 @@ $('shade').onclick = closeDrawer;
 
 // ---------- التنقل ----------
 let turn = 0;
+let guard = null;  // فاتورة مفتوحة تحتاج حماية عند مغادرتها
+const leaveClean = () => { if (guard) delete drafts[guard.name]; guard = null; };
+function navigate() {
+  const next = location.hash.slice(1).split('/')[0];
+  if (guard && token && next !== guard.name) {
+    if (guard.keep?.includes(next)) guard.save();
+    else if (!guard.dirty()) delete drafts[guard.name];
+    else if (confirm('الفاتورة لم تُحفظ بعد. هل تريد الخروج منها ومسحها؟\n«إلغاء» للمتابعة فيها')) delete drafts[guard.name];
+    else { history.pushState(null, '', '#' + guard.name); closeDrawer(); return; }
+  }
+  render();
+}
 async function render() {
+  guard = null;
   const mine = ++turn, [name, ...args] = location.hash.slice(1).split('/');
   const s = token ? screens[name] || screens.home : null;
   const view = el('div');
@@ -1158,13 +1321,14 @@ async function render() {
   $('back').hidden = !s || s === screens.home;
   $('menu').hidden = !s;
   closeDrawer();
+  document.body.classList.remove('a4');
   if (s === screens.home) $('title').textContent = load('settings', {}).name || s.title;
   $('today').textContent = new Date().toLocaleDateString('ar-EG-u-nu-latn', {weekday: 'long', day: 'numeric', month: 'long', year: 'numeric'});
   if (!s) return loginScreen(view).catch(x => note(x.message));
   if (!allowed(s)) return note('لا تملك صلاحية هذه الشاشة');
   try { await s.fn(view, ...args); } catch (x) { if (mine === turn) note(x.message); }
 }
-window.onhashchange = render;
+window.onhashchange = navigate;
 window.addEventListener('online', () => flush().then(prefetch));
 setInterval(flush, 30000);
 if (!native && 'serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js');

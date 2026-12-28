@@ -1,4 +1,5 @@
 """واجهة HTTP يستخدمها موقع الويب وتطبيق الأندرويد معاً."""
+import base64
 import hashlib
 import json
 import os
@@ -25,7 +26,7 @@ def Field(*args, **kwargs):
 from starlette.background import BackgroundTask
 from starlette.staticfiles import StaticFiles
 
-from . import core, db, mail
+from . import core, db, excel, mail
 
 MAX = 10**12
 
@@ -61,8 +62,11 @@ def hash_pin(pin, salt):
 def create_user(con, name, pin, role):
     core.need(len(pin) >= 4, 'الرمز 4 خانات على الأقل')
     salt = secrets.token_bytes(16)
-    return con.execute('INSERT INTO users(name,salt,pin_hash,role) VALUES(?,?,?,?)',
+    new = con.execute('INSERT INTO users(name,salt,pin_hash,role) VALUES(?,?,?,?)',
                        (name, salt, hash_pin(pin, salt), role)).lastrowid
+    if role == 'cashier':
+        db.add_box(con, new, name)
+    return new
 
 
 class Login(BaseModel):
@@ -86,6 +90,7 @@ class UserDetails(BaseModel):
     perms: list[str] = []
     pin: str = Field('', max_length=64)
     email: Optional[str] = Field(None, max_length=120)
+    active: Optional[bool] = None
 
 
 class MailSettings(BaseModel):
@@ -93,6 +98,8 @@ class MailSettings(BaseModel):
     password: str = Field('', max_length=100)  # فارغة = دون تغيير
     to: str = Field('', max_length=120)
     auto: bool = False
+    hour: int = Field(20, ge=0, le=23)
+    times: int = Field(1, ge=1, le=24)
 
 
 class BackupMail(BaseModel):
@@ -136,7 +143,17 @@ class Transfer(BaseModel):
     qty: int = Field(gt=0, le=MAX)
 
 
+class Code(BaseModel):
+    code: str = Field(max_length=64)
+    label: str = Field('', max_length=40)
+
+
+class Upload(BaseModel):
+    data: str = Field(max_length=8_000_000)  # base64
+
+
 class NewItem(BaseModel):
+    extra: Optional[list[Code]] = None
     name: str = Field(min_length=1)
     unit: str = Field(min_length=1)
     price: int = Field(ge=0, le=MAX)
@@ -157,6 +174,7 @@ class Frozen(BaseModel):
 
 
 class ItemDetails(BaseModel):
+    extra: Optional[list[Code]] = None
     name: Optional[str] = Field(None, min_length=1, max_length=120)
     price: int = Field(ge=0, le=MAX)
     barcode: Optional[str] = Field(None, max_length=64)
@@ -263,6 +281,7 @@ class SaleRow(BaseModel):
     qty: int = Field(gt=0, le=10**9)
     components: Optional[dict[int, int]] = None
     pack: bool = False
+    variant: Optional[str] = Field(None, max_length=60)
 
 
 class Sale(BaseModel):
@@ -353,7 +372,7 @@ def create_app(path=None):
     def current(authorization: str = Header(''), con=Depends(get_db)):
         digest = hashlib.sha256(authorization.removeprefix('Bearer ').encode()).hexdigest()
         row = con.execute('SELECT u.id,u.name,u.role,u.perms FROM sessions s JOIN users u ON u.id=s.user_id '
-                          'WHERE token_hash=? AND expires>?', (digest, time.time())).fetchone()
+                          'WHERE token_hash=? AND expires>? AND u.active=1', (digest, time.time())).fetchone()
         if not row:
             raise HTTPException(401, 'سجّل الدخول')
         return row
@@ -378,6 +397,21 @@ def create_app(path=None):
             need_perm(user, 'discount')
         if body.paid is not None and body.customer_id is not None:
             need_perm(user, 'credit')
+
+    def box_of(con, user):
+        """صندوق المستخدم؛ المدير يعمل على الصندوق الرئيسي."""
+        if user['role'] == 'manager':
+            return None
+        row = con.execute('SELECT id FROM wallets WHERE user_id=?', (user['id'],)).fetchone()
+        return row['id'] if row else None
+
+    def wallet_for(con, user, wallet):
+        if wallet is None:
+            return box_of(con, user)
+        owner = con.execute('SELECT user_id FROM wallets WHERE id=?', (wallet,)).fetchone()
+        if owner and owner['user_id'] not in (None, user['id']) and user['role'] != 'manager':
+            raise HTTPException(403, 'هذا صندوق مستخدم آخر')
+        return wallet
 
     def write(con, fn, *args, **kwargs):
         with db.transaction(con):
@@ -411,7 +445,7 @@ def create_app(path=None):
     @app.post('/api/login/device')
     def device_login(body: DeviceLogin, con=Depends(get_db)):
         with db.transaction(con):
-            user = con.execute('SELECT u.* FROM remembered r JOIN users u ON u.id=r.user_id WHERE r.token_hash=? AND r.expires>?',
+            user = con.execute('SELECT u.* FROM remembered r JOIN users u ON u.id=r.user_id WHERE r.token_hash=? AND r.expires>? AND u.active=1',
                                (digest(body.token), time.time())).fetchone()
             if not user:
                 raise HTTPException(401, 'انتهى دخول البصمة؛ ادخل بالرمز السري')
@@ -423,7 +457,7 @@ def create_app(path=None):
         with db.transaction(con):
             user = con.execute('SELECT * FROM users WHERE name=?', (body.name,)).fetchone()
             ok = False
-            if user and user['locked_until'] <= time.time():
+            if user and user['active'] and user['locked_until'] <= time.time():
                 ok = secrets.compare_digest(hash_pin(body.pin, user['salt']), user['pin_hash'])
                 fails = 0 if ok else user['fails'] + 1
                 lock = time.time() + 900 if fails >= 5 else 0
@@ -452,6 +486,13 @@ def create_app(path=None):
                                   (body.role, ','.join(p for p in body.perms if p in PERMS), user_id)).rowcount, 'غير موجود')
             if body.email is not None:
                 con.execute('UPDATE users SET email=? WHERE id=?', (mail.clean_address(body.email) or None, user_id))
+            if body.active is not None:
+                core.need(body.active or user_id != user['id'], 'لا يمكنك إيقاف حسابك')
+                con.execute('UPDATE users SET active=? WHERE id=?', (int(body.active), user_id))
+                if not body.active:
+                    forget(con, user_id)
+            if body.role == 'cashier':
+                db.add_box(con, user_id, con.execute('SELECT name FROM users WHERE id=?', (user_id,)).fetchone()[0])
             if body.pin:
                 core.need(len(body.pin) >= (6 if body.role == 'manager' else 4), 'الرمز قصير')
                 salt = secrets.token_bytes(16)
@@ -467,52 +508,44 @@ def create_app(path=None):
     def mail_settings(user=Depends(manager)):
         config = mail.load(path)
         return {'email': config.get('email', ''), 'to': config.get('to', ''), 'auto': config.get('auto', False),
+                'hour': config.get('hour', 20), 'times': config.get('times', 1), 'error': config.get('error', ''),
                 'last': config.get('last'), 'configured': mail.configured(config)}
 
     @app.post('/api/mail')
     def save_mail(body: MailSettings, user=Depends(manager)):
         old = mail.load(path)
         email = mail.clean_address(body.email)
-        password = body.password.replace(' ', '')
+        password = mail.clean_password(body.password)
         if not password and email == old.get('email'):
             password = old.get('password', '')
         core.need(not email or password, 'أدخل كلمة مرور التطبيق')
         mail.save(path, {'email': email, 'password': password, 'to': mail.clean_address(body.to), 'auto': body.auto,
-                         'last': old.get('last')})
+                         'hour': body.hour, 'times': body.times, 'last': old.get('last')})
         return {'ok': True}
 
     @app.post('/api/backup/email')
-    def email_backup(body: BackupMail, user=Depends(manager)):
-        config = mail.load(path)
-        if body.auto and not (config.get('auto') and mail.configured(config)
-                              and time.time() - (config.get('last') or 0) >= 20 * 3600):
-            return {'sent': False}
-        core.need(mail.configured(config), 'احفظ إعدادات البريد أولاً')
-        with tempfile.TemporaryDirectory() as folder:
-            target = os.path.join(folder, 'backup.db')
-            db.snapshot(path, target)
-            data = Path(target).read_bytes()
-        day = time.strftime('%Y-%m-%d', time.gmtime(time.time() + 3 * 3600))
-        to = config.get('to') or config['email']
-        mail.send(config, to, f'نسخة احتياطية للبرنامج المحاسبي {day}',
-                  'النسخة مرفقة. للاسترجاع: احفظ الملف في الهاتف ثم «استرجاع نسخة». الملف يحوي كل بيانات المحل، فلا تشاركه.',
-                  (f'shop-backup-{day}.db', data))
-        mail.save(path, {**config, 'last': time.time()})
-        return {'sent': True, 'to': to}
+    def email_backup(body: BackupMail, user=Depends(current)):
+        # الموعد المجدول يعمل أياً كان المستخدم الداخل؛ والإرسال الفوري للمدير
+        if body.auto:
+            return {'sent': mail.backup_if_due(path)}
+        manager(user)
+        return {'sent': True, 'to': mail.backup_now(path)}
 
     @app.post('/api/recover/start')
     def recover_start(body: RecoverStart, con=Depends(get_db)):
         user = con.execute('SELECT id,email FROM users WHERE name=?', (body.name.strip(),)).fetchone()
-        core.need(user and user['email'], 'لا يوجد بريد مرتبط بهذا المستخدم')
+        core.need(user, 'لا يوجد مستخدم بهذا الاسم')
         config = mail.load(path)
-        core.need(mail.configured(config), 'لم يُضبط بريد الإرسال في البرنامج')
+        core.need(mail.configured(config), 'لم يُضبط بريد الإرسال في هذا الهاتف؛ يضبطه المدير من «النسخ الاحتياطي»')
+        to = user['email'] or mail.recipient(config)  # دون بريد خاص يصل الرمز إلى بريد المحل
         sent = codes.get(user['id'])
         core.need(not sent or time.time() - sent[1] >= 60, 'أُرسل رمز قبل قليل؛ انتظر دقيقة')
         code = f'{secrets.randbelow(10**6):06d}'
-        mail.send(config, user['email'], 'رمز استرجاع الدخول',
+        mail.send(config, to, f'رمز استرجاع الدخول: {body.name.strip()}',
                   f'رمز التحقق: {code}\nصالح لعشر دقائق. إن لم تطلبه فتجاهل الرسالة.')
         codes[user['id']] = (hashlib.sha256(code.encode()).hexdigest(), time.time(), 0)
-        return {'ok': True}
+        name, _, domain = to.partition('@')
+        return {'ok': True, 'to': f'{name[:2]}***@{domain}'}
 
     @app.post('/api/recover/finish')
     def recover_finish(body: RecoverFinish, con=Depends(get_db)):
@@ -541,8 +574,7 @@ def create_app(path=None):
 
     @app.post('/api/items/{item_id}/barcode')
     def set_barcode(item_id: int, body: Barcode, con=Depends(get_db), user=Depends(allow('items'))):
-        core.need(not con.execute('SELECT 1 FROM items WHERE id<>? AND (barcode=? OR pack_barcode=?)',
-                                  (item_id, body.barcode, body.barcode)).fetchone(), 'الباركود مستخدم لصنف آخر')
+        core.code_free(con, body.barcode, item_id)
         core.need(con.execute('UPDATE items SET barcode=? WHERE id=?', (body.barcode, item_id)).rowcount, 'غير موجود')
         return {'id': item_id}
 
@@ -574,7 +606,7 @@ def create_app(path=None):
 
     @app.get('/api/wallets')
     def wallets(con=Depends(get_db), user=Depends(current)):
-        return [dict(r) for r in con.execute('SELECT id,name FROM wallets ORDER BY id')]
+        return [dict(r) for r in con.execute('SELECT id,name,user_id FROM wallets ORDER BY id')]
 
     @app.post('/api/wallets')
     def add_wallet(body: Name, con=Depends(get_db), user=Depends(allow('vouchers'))):
@@ -613,7 +645,10 @@ def create_app(path=None):
 
     @app.post('/api/exchange')
     def exchange(body: Exchange, con=Depends(get_db), user=Depends(allow('vouchers'))):
-        return write(con, core.exchange, user['id'], **dump(body))
+        data = dump(body)
+        data['source_wallet'] = wallet_for(con, user, data.get('source_wallet'))
+        data['target_wallet'] = wallet_for(con, user, data.get('target_wallet'))
+        return write(con, core.exchange, user['id'], **data)
 
     @app.get('/api/items')
     def items(con=Depends(get_db), user=Depends(current)):
@@ -630,6 +665,7 @@ def create_app(path=None):
                 row['components'] = [dict(c) for c in con.execute(
                     'SELECT r.component_id, x.name, x.unit, r.qty, r.extra_price FROM recipe r '
                     'JOIN items x ON x.id=r.component_id WHERE r.item_id=?', (i['id'],))]
+            row['extra'] = [dict(c) for c in con.execute('SELECT code,label FROM barcodes WHERE item_id=? ORDER BY rowid', (i['id'],))]
             if perms_of(user) & {'items', 'purchases', 'reports'}:
                 row['stock_value'] = i['value']
                 row['buy_price'] = i['buy_price']
@@ -639,6 +675,19 @@ def create_app(path=None):
     @app.post('/api/items')
     def add_item(body: NewItem, con=Depends(get_db), user=Depends(allow('items'))):
         return write(con, core.add_item, **dump(body), user=user['id'])
+
+    @app.get('/api/import/template')
+    def import_template(user=Depends(allow('items'))):
+        return {'data': base64.b64encode(excel.template()).decode()}
+
+    @app.post('/api/import/items')
+    def import_items(body: Upload, con=Depends(get_db), user=Depends(allow('items'))):
+        try:
+            data = base64.b64decode(body.data, validate=True)
+        except ValueError:
+            raise HTTPException(400, 'ملف غير صالح')
+        with db.transaction(con):
+            return excel.import_items(con, user['id'], data)
 
     @app.post('/api/items/{item_id}')
     def set_item(item_id: int, body: ItemDetails, con=Depends(get_db), user=Depends(allow('items'))):
@@ -684,20 +733,20 @@ def create_app(path=None):
     def purchase(body: Purchase, con=Depends(get_db), user=Depends(allow('purchases'))):
         return write(con, core.purchase, user['id'], body.supplier_id,
                      [(r.item_id, r.qty, r.value) for r in body.rows], body.paid, body.freight, body.currency,
-                     body.wallet_id, body.warehouse_id, dict(enumerate(body.expiry)), body.note)
+                     wallet_for(con, user, body.wallet_id), body.warehouse_id, dict(enumerate(body.expiry)), body.note)
 
     @app.post('/api/sales')
     def sale(body: Sale, con=Depends(get_db), user=Depends(allow('sale'))):
         check_sale(user, body)
         return write(con, core.sale, user['id'], [dump(r) for r in body.rows],
                      body.paid, body.customer_id, body.discount, body.client_ref,
-                     currency=body.currency, wallet=body.wallet_id, warehouse_id=body.warehouse_id, note=body.note)
+                     currency=body.currency, wallet=wallet_for(con, user, body.wallet_id), warehouse_id=body.warehouse_id, note=body.note)
 
     @app.post('/api/sync')
     def sync(body: OfflineSale, con=Depends(get_db), user=Depends(allow('sale'))):
         check_sale(user, body)
         data = dump(body)
-        data['wallet'] = data.pop('wallet_id')
+        data['wallet'] = wallet_for(con, user, data.pop('wallet_id'))
         return core.sync_sale(con, user['id'], data)
 
     @app.get('/api/held')
@@ -746,7 +795,7 @@ def create_app(path=None):
 
     @app.post('/api/purchase-returns')
     def purchase_return(body: PurchaseReturn, con=Depends(get_db), user=Depends(allow('purchases'))):
-        return write(con, core.purchase_return, user['id'], **dump(body))
+        return write(con, core.purchase_return, user['id'], **dump(body), box=box_of(con, user))
 
     @app.post('/api/stocktake')
     def stocktake(body: Stocktake, con=Depends(get_db), user=Depends(allow('items'))):
@@ -754,7 +803,7 @@ def create_app(path=None):
 
     @app.post('/api/cash-count')
     def cash_count(body: CashCount, con=Depends(get_db), user=Depends(allow('vouchers'))):
-        return write(con, core.cash_count, user['id'], body.counted, body.currency, body.wallet_id)
+        return write(con, core.cash_count, user['id'], body.counted, body.currency, wallet_for(con, user, body.wallet_id))
 
     @app.post('/api/journal')
     def journal(body: Entry, con=Depends(get_db), user=Depends(allow('accounting'))):
@@ -767,7 +816,7 @@ def create_app(path=None):
 
     @app.get('/api/users')
     def users(con=Depends(get_db), user=Depends(manager)):
-        return [{'id': r['id'], 'name': r['name'], 'role': r['role'], 'perms': sorted(perms_of(r)), 'email': r['email'] or ''}
+        return [{'id': r['id'], 'name': r['name'], 'role': r['role'], 'perms': sorted(perms_of(r)), 'email': r['email'] or '', 'active': bool(r['active'])}
                 for r in con.execute('SELECT * FROM users ORDER BY id')]
 
     @app.get('/api/dashboard')
@@ -775,6 +824,9 @@ def create_app(path=None):
         today = con.execute("SELECT date('now','+3 hours')").fetchone()[0]
         sales = con.execute("SELECT COALESCE(SUM(total),0) FROM docs WHERE type='sale' AND voided_by IS NULL AND date(created)=?", (today,)).fetchone()[0]
         out = {'today': today, 'sales': sales}
+        mine = box_of(con, user)
+        if mine:
+            out['my_box'] = core.on_hand(con, None, mine)
         have = perms_of(user)
         if have & {'reports', 'vouchers'}:
             foreign = {r['currency']: r['amount'] for r in con.execute(
@@ -805,12 +857,25 @@ def create_app(path=None):
 
     @app.post('/api/returns')
     def sale_return(body: Return, con=Depends(get_db), user=Depends(allow('returns'))):
-        return write(con, core.sale_return, user['id'], **dump(body))
+        return write(con, core.sale_return, user['id'], **dump(body), box=box_of(con, user))
 
     @app.post('/api/vouchers')
     def voucher(body: Voucher, con=Depends(get_db), user=Depends(current)):
         need_perm(user, *(('receipts', 'vouchers') if body.type == 'receipt' else ('vouchers',)))
-        return write(con, core.voucher, user['id'], body.type, body.amount, body.party_id, body.memo, body.currency, body.wallet_id)
+        return write(con, core.voucher, user['id'], body.type, body.amount, body.party_id, body.memo, body.currency, wallet_for(con, user, body.wallet_id))
+
+    @app.get('/api/reports/capital')
+    def capital(con=Depends(get_db), user=Depends(allow('reports'))):
+        return core.capital(con)
+
+    @app.get('/api/boxes')
+    def boxes(con=Depends(get_db), user=Depends(manager)):
+        out = []
+        for w in con.execute('SELECT w.id,w.name,u.name AS user,u.active FROM wallets w JOIN users u ON u.id=w.user_id ORDER BY w.id').fetchall():
+            amounts = [dict(r) for r in con.execute('SELECT currency, SUM(CASE WHEN currency IS NULL THEN debit-credit ELSE fx END) AS amount '
+                                                   'FROM journal WHERE account=? AND wallet=? GROUP BY currency', (core.CASH, w['id']))]
+            out.append({**dict(w), 'amounts': [a for a in amounts if a['amount']]})
+        return out
 
     @app.get('/api/reports/trial-balance')
     def trial(start: Optional[str] = None, end: Optional[str] = None, con=Depends(get_db), user=Depends(allow('reports', 'accounting'))):

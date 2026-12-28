@@ -2,6 +2,7 @@
 import sqlite3
 import threading
 import time
+import traceback
 
 import uvicorn
 from fastapi.responses import JSONResponse
@@ -61,6 +62,16 @@ def build(path, port):
     return app
 
 
+def scheduled_backups(path):
+    """يفحص مواعيد النسخ كل دقيقة ما دام البرنامج يعمل."""
+    while True:
+        time.sleep(60)
+        try:
+            mail.backup_if_due(path)
+        except Exception:  # خطأ عابر لا يوقف الجدولة
+            traceback.print_exc()
+
+
 def start(path, port):
     """يبدأ الخادم مرة واحدة ولا يعود قبل أن يصبح جاهزاً."""
     global _thread, _path
@@ -71,6 +82,7 @@ def start(path, port):
                                            log_level='warning', loop='asyncio', http='h11', lifespan='off'))
     _thread = threading.Thread(target=server.run, daemon=True)
     _thread.start()
+    threading.Thread(target=scheduled_backups, args=(path,), daemon=True).start()
     for _ in range(600):
         if server.started:
             return

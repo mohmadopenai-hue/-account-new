@@ -214,6 +214,29 @@ def usable(con, item_id):
     return it
 
 
+def code_free(con, code, item_id):
+    need(not con.execute('SELECT 1 FROM items WHERE id<>? AND (barcode=? OR pack_barcode=?)', (item_id, code, code)).fetchone()
+         and not con.execute('SELECT 1 FROM barcodes WHERE item_id<>? AND code=?', (item_id, code)).fetchone(),
+         f'الباركود {code} مستخدم لصنف آخر')
+
+
+def set_barcodes(con, item_id, extra):
+    """extra: [{code, label}] باركودات إضافية بالاسم نفسه، مثل ألوان منتج التجميل."""
+    it = item(con, item_id)
+    seen = {c for c in (it['barcode'], it['pack_barcode']) if c}
+    rows = []
+    for e in extra:
+        code, label = e['code'].strip(), (e.get('label') or '').strip()
+        if not code:
+            continue
+        need(code not in seen, f'الباركود {code} مكرر')
+        seen.add(code)
+        code_free(con, code, item_id)
+        rows.append((code, item_id, label))
+    con.execute('DELETE FROM barcodes WHERE item_id=?', (item_id,))
+    con.executemany('INSERT INTO barcodes(code,item_id,label) VALUES(?,?,?)', rows)
+
+
 def freeze_item(con, item_id, frozen=True):
     item(con, item_id)
     con.execute('UPDATE items SET frozen=? WHERE id=?', (int(frozen), item_id))
@@ -229,7 +252,7 @@ def delete_item(con, item_id):
                 or con.execute('SELECT 1 FROM moves WHERE item_id=?', (item_id,)).fetchone()
                 or con.execute('SELECT 1 FROM stock WHERE item_id=? AND qty<>0', (item_id,)).fetchone())
     need(not recorded and not it['qty'] and not it['value'], 'لا يمكن حذف صنف له رصيد أو قيود. يمكنك تجميده')
-    for table in ('recipe', 'stock', 'batches', 'items'):
+    for table in ('recipe', 'stock', 'batches', 'barcodes', 'items'):
         con.execute(f"DELETE FROM {table} WHERE {'id' if table == 'items' else 'item_id'}=?", (item_id,))
     return item_id
 
@@ -243,11 +266,11 @@ def balance(con, account, party_id=None):
 
 # ---------- الأصناف ----------
 def add_item(con, name, unit, price, category=None, buy_price=0, barcode=None, pack_size=0, pack_price=0,
-             pack_barcode=None, min_qty=0, qty=0, expiry=None, warehouse_id=MAIN, user=None):
+             pack_barcode=None, min_qty=0, qty=0, expiry=None, warehouse_id=MAIN, user=None, extra=None):
     """qty: كمية موجودة عند إضافة الصنف، تُسجَّل بسعر الشراء مقابل رأس المال."""
     name = unique_name(con, name)
     new = con.execute("INSERT INTO items(name,unit,kind,price) VALUES(?,?,'stock',?)", (name, unit, price)).lastrowid
-    set_item(con, new, price, barcode, pack_size, pack_price, pack_barcode, min_qty, category, buy_price)
+    set_item(con, new, price, barcode, pack_size, pack_price, pack_barcode, min_qty, category, buy_price, extra=extra)
     if qty:
         need(buy_price > 0, 'أدخل سعر الشراء حتى تُحسب قيمة الكمية')
         warehouse(con, warehouse_id)
@@ -312,7 +335,7 @@ def available(con, item_id, warehouse_id=MAIN):
 
 
 def set_item(con, item_id, price, barcode=None, pack_size=0, pack_price=0, pack_barcode=None, min_qty=0,
-             category=None, buy_price=None, name=None):
+             category=None, buy_price=None, name=None, extra=None):
     """سعر الصنف وباركوده وكرتونه وحد التنبيه. المخزون يبقى دائماً بالوحدة الصغرى."""
     it = item(con, item_id)
     barcode, pack_barcode = (barcode or '').strip() or None, (pack_barcode or '').strip() or None
@@ -323,14 +346,16 @@ def set_item(con, item_id, price, barcode=None, pack_size=0, pack_price=0, pack_
     codes = [x for x in (barcode, pack_barcode) if x]
     need(len(codes) == len(set(codes)), 'باركود الكرتون يجب أن يختلف عن باركود الحبة')
     for code in codes:
-        need(not con.execute('SELECT 1 FROM items WHERE id<>? AND (barcode=? OR pack_barcode=?)',
-                             (item_id, code, code)).fetchone(), f'الباركود {code} مستخدم لصنف آخر')
+        code_free(con, code, item_id)
     if name is not None and name != it['name']:
         con.execute('UPDATE items SET name=? WHERE id=?', (unique_name(con, name, item_id), item_id))
     con.execute('UPDATE items SET price=?, barcode=?, pack_size=?, pack_price=?, pack_barcode=?, min_qty=? WHERE id=?',
                 (price, barcode, pack_size, pack_price, pack_barcode, min_qty, item_id))
     con.execute('UPDATE items SET category=COALESCE(?,category), buy_price=COALESCE(?,buy_price) WHERE id=?',
                 (None if category is None else category.strip(), buy_price, item_id))
+    if extra is None:  # لم تُرسل القائمة: تبقى كما هي، مع منع تعارضها مع الباركود الجديد
+        extra = [dict(r) for r in con.execute('SELECT code,label FROM barcodes WHERE item_id=?', (item_id,))]
+    set_barcodes(con, item_id, extra)
     return item_id
 
 
@@ -479,6 +504,9 @@ def sale(con, user, rows, paid=None, customer_id=None, discount=0, client_ref=No
             moves.append((it['id'], base, cost))
             if pack:
                 details = f"كرتون × {qty // 1000} (في الكرتون {it['pack_size']})"
+            variant = (row.get('variant') or '').strip()
+            if variant:
+                details = f'{variant} — {details}' if pack else variant
         if row.get('charged') is not None:
             differs = differs or row['charged'] != price
             price = row['charged']
@@ -537,7 +565,15 @@ def sync_sale(con, user, sale_data):
         return {'status': 'held', 'reason': str(exc)}
 
 
-def sale_return(con, user, line_id, qty, resellable=True, refund='cash', new_price=None):
+def drawer(con, original, own):
+    """المبلغ النقدي يخرج من صندوق من ينفذ العملية؛ وما دُفع بمحفظة يعود إليها."""
+    if own is None:
+        return original
+    cash = original is None or con.execute('SELECT 1 FROM wallets WHERE id=? AND user_id IS NOT NULL', (original,)).fetchone()
+    return own if cash else original
+
+
+def sale_return(con, user, line_id, qty, resellable=True, refund='cash', new_price=None, box=None):
     line = con.execute("""SELECT l.*, d.party_id, d.total AS doc_total, d.currency, d.rate, d.fx_total,
         d.warehouse_id, d.wallet_id,
         (SELECT SUM(amount) FROM lines x WHERE x.doc_id=d.id) AS subtotal
@@ -559,7 +595,8 @@ def sale_return(con, user, line_id, qty, resellable=True, refund='cash', new_pri
     currency = line['currency']
     foreign = share(line['fx_total'], value, line['doc_total']) if currency else value
     if refund == 'cash':
-        out = cash_out_value(con, currency, foreign, line['wallet_id'])
+        wallet = drawer(con, line['wallet_id'], box)
+        out = cash_out_value(con, currency, foreign, wallet)
     else:
         need(line['party_id'] is not None, 'الفاتورة بدون عميل؛ رد القيمة نقداً')
     doc = new_doc(con, 'sale_return', user, value, line['party_id'], value if refund == 'cash' else 0)
@@ -576,7 +613,7 @@ def sale_return(con, user, line_id, qty, resellable=True, refund='cash', new_pri
     con.execute('INSERT INTO lines(doc_id,item_id,qty,amount,cost) VALUES(?,?,?,?,?)', (doc, target, qty, value, cost))
     set_currency(con, doc, currency, line['rate'], foreign, foreign if refund == 'cash' else 0)
     if refund == 'cash':
-        money = [(CASH, 0, out, None, currency, -foreign, line['wallet_id']), fx_line(value - out)]
+        money = [(CASH, 0, out, None, currency, -foreign, wallet), fx_line(value - out)]
     else:
         money = [(CUSTOMERS, 0, value, line['party_id'], currency, -foreign)]
     post(con, doc, [(RETURNS, value, 0, None), *money, (STOCK if resellable else DAMAGE, cost, 0, None), (COGS, 0, cost, None), *adjust])
@@ -635,7 +672,7 @@ def exchange(con, user, source, amount, target, received, memo=None, source_wall
     return doc
 
 
-def purchase_return(con, user, line_id, qty, refund='account'):
+def purchase_return(con, user, line_id, qty, refund='account', box=None):
     line = con.execute("SELECT l.*, d.party_id, d.currency, d.rate, d.warehouse_id, d.wallet_id FROM lines l JOIN docs d ON d.id=l.doc_id WHERE l.id=? AND d.type='purchase'",
                        (line_id,)).fetchone()
     need(line, 'سطر الفاتورة غير موجود')
@@ -651,7 +688,7 @@ def purchase_return(con, user, line_id, qty, refund='account'):
     con.execute('UPDATE lines SET ret_qty=ret_qty+?, ret_amount=ret_amount+? WHERE id=?', (qty, value, line_id))
     con.execute('INSERT INTO lines(doc_id,item_id,qty,amount,cost) VALUES(?,?,?,?,?)', (doc, line['item_id'], qty, value, cost))
     if refund == 'cash':
-        money = (CASH, value, 0, None, currency, foreign, line['wallet_id'])
+        money = (CASH, value, 0, None, currency, foreign, drawer(con, line['wallet_id'], box))
     else:
         money = (SUPPLIERS, value, 0, line['party_id'], currency, foreign)
     diff = cost - value  # فرق المتوسط أو النقل غير المسترد
@@ -758,6 +795,22 @@ def statements(con, start=None, end=None):
             'equity': total(to_date, 'equity', -1) + retained}
 
 
+def capital(con):
+    """رأس المال الحالي: ما لدى المحل ناقص ما عليه."""
+    def total(account):
+        return balance(con, account)
+
+    cash = con.execute('SELECT COALESCE(SUM(debit-credit),0) FROM journal WHERE account=? AND wallet IS NULL', (CASH,)).fetchone()[0]
+    boxes = con.execute('SELECT COALESCE(SUM(j.debit-j.credit),0) FROM journal j JOIN wallets w ON w.id=j.wallet WHERE j.account=? AND w.user_id IS NOT NULL', (CASH,)).fetchone()[0]
+    wallets = total(CASH) - cash - boxes
+    stock, customers, suppliers = total(STOCK), total(CUSTOMERS), -total(SUPPLIERS)
+    assets = cash + boxes + wallets + stock + customers
+    s = statements(con)
+    return {'cash': cash, 'boxes': boxes, 'wallets': wallets, 'stock': stock, 'customers': customers, 'assets': assets,
+            'suppliers': suppliers, 'net': assets - suppliers, 'invested': -total(CAPITAL), 'drawings': total(DRAWINGS),
+            'profit': s['net_profit']}
+
+
 def report(con, start, end):
     """تقرير الفترة (شاملاً اليومين)."""
     period = (start, end)
@@ -777,7 +830,7 @@ def report(con, start, end):
         row['cost'] += r['cost'] - r['ret_cost']
     for row in items.values():
         row['profit'] = row['sales'] - row['cost']
-    stock = [dict(r) for r in con.execute("SELECT name, unit, qty, value FROM items WHERE kind='stock' ORDER BY name")]
+    stock = [dict(r) for r in con.execute("SELECT name, unit, qty, value, price FROM items WHERE kind='stock' ORDER BY name")]
     debts = [dict(r) for r in con.execute(
         'SELECT p.name, p.kind, p.phone, SUM(CASE WHEN p.kind=\'customer\' THEN j.debit-j.credit ELSE j.credit-j.debit END) AS amount '
         'FROM journal j JOIN parties p ON p.id=j.party_id WHERE j.account IN (?,?) GROUP BY p.id HAVING amount<>0 ORDER BY amount DESC',

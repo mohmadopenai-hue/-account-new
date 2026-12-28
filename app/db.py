@@ -9,6 +9,8 @@ CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NU
 CREATE TABLE IF NOT EXISTS sessions(token_hash TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id), expires REAL NOT NULL);
 -- دخول البصمة: رمز طويل الأمد محفوظ في هاتف المستخدم
 CREATE TABLE IF NOT EXISTS remembered(token_hash TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id), expires REAL NOT NULL);
+-- باركودات إضافية للصنف الواحد (ألوان أو أحجام بالاسم نفسه)
+CREATE TABLE IF NOT EXISTS barcodes(code TEXT PRIMARY KEY, item_id INTEGER NOT NULL REFERENCES items(id), label TEXT NOT NULL DEFAULT '');
 CREATE TABLE IF NOT EXISTS accounts(code TEXT PRIMARY KEY, name TEXT NOT NULL,
   kind TEXT NOT NULL CHECK(kind IN ('asset','liability','equity','revenue','expense')));
 CREATE TABLE IF NOT EXISTS parties(id INTEGER PRIMARY KEY, kind TEXT NOT NULL CHECK(kind IN ('customer','supplier')), name TEXT NOT NULL, phone TEXT);
@@ -55,7 +57,8 @@ NEW_COLUMNS = {
               'pack_barcode TEXT', 'min_qty INTEGER NOT NULL DEFAULT 0',
               'category TEXT', 'buy_price INTEGER NOT NULL DEFAULT 0', 'frozen INTEGER NOT NULL DEFAULT 0'],
     'parties': ['credit_limit INTEGER NOT NULL DEFAULT 0'],
-    'users': ['perms TEXT', 'email TEXT'],
+    'users': ['perms TEXT', 'email TEXT', 'active INTEGER NOT NULL DEFAULT 1'],
+    'wallets': ['user_id INTEGER'],
     'docs': ['voided_by INTEGER', 'currency TEXT', 'rate INTEGER', 'fx_total INTEGER', 'fx_paid INTEGER', 'warehouse_id INTEGER', 'wallet_id INTEGER', 'note TEXT'],
     'journal': ['currency TEXT', 'fx INTEGER NOT NULL DEFAULT 0', 'wallet INTEGER'],
 }
@@ -100,7 +103,20 @@ def init(path):
     con.execute("INSERT OR IGNORE INTO warehouses VALUES(1,'المخزن الرئيسي')")
     if not con.execute('SELECT 1 FROM wallets').fetchone():
         con.executemany('INSERT INTO wallets(name) VALUES(?)', [('جوالي',), ('جيب',), ('ون كاش',), ('فلوسك',), ('الكريمي',)])
+    with transaction(con):
+        for user in con.execute("SELECT id,name FROM users WHERE role='cashier'").fetchall():
+            add_box(con, user['id'], user['name'])
     con.close()
+
+
+def add_box(con, user_id, name):
+    """لكل مستخدم غير المدير صندوق نقدي خاص به."""
+    if con.execute('SELECT 1 FROM wallets WHERE user_id=?', (user_id,)).fetchone():
+        return
+    title = f'صندوق {name}'
+    while con.execute('SELECT 1 FROM wallets WHERE name=?', (title,)).fetchone():
+        title += ' (مستخدم)'
+    con.execute('INSERT INTO wallets(name,user_id) VALUES(?,?)', (title, user_id))
 
 
 def snapshot(source_path, target):

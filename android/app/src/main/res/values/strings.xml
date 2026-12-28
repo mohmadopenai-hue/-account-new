@@ -17,4 +17,8 @@
     <string name="no_app">لا يوجد تطبيق مناسب للإرسال</string>
     <string name="fingerprint_title">الدخول بالبصمة</string>
     <string name="use_pin">استخدم الرمز السري</string>
+    <string name="allow_bluetooth">اسمح بإذن البلوتوث ثم اضغط الزر مرة أخرى</string>
+    <string name="bluetooth_off">شغّل البلوتوث أولاً</string>
+    <string name="printer_failed">تعذر الاتصال بالطابعة. تأكد أنها تعمل ومقترنة</string>
+    <string name="file_saved">تم حفظ الملف</string>
 </resources>

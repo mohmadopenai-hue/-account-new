@@ -5,3 +5,4 @@ pytest==9.1.1
 starlette==1.7.0
 uvicorn==0.55.0
 certifi
+openpyxl==3.1.5

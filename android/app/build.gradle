@@ -70,6 +70,8 @@ chaquopy {
             install 'starlette==0.41.3'
             install 'uvicorn==0.34.0'
             install 'certifi'
+            install 'openpyxl==3.1.5'
+            install 'et_xmlfile'
         }
     }
     sourceSets {
